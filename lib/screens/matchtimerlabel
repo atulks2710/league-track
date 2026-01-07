@@ -1,0 +1,159 @@
+import 'dart:async';
+import 'flutter/material.dart';
+/// MatchTimerLabel (isolated per-second updates and host monitor)
+class MatchTimerLabel extends StatefulWidget {
+  final DocumentReference fixtureRef;
+  final bool isHost;
+  const MatchTimerLabel({Key? key, required this.fixtureRef, required this.isHost}) : super(key: key);
+
+  @override
+  _MatchTimerLabelState createState() => _MatchTimerLabelState();
+}
+
+class _MatchTimerLabelState extends State<MatchTimerLabel> {
+  late StreamSubscription<DocumentSnapshot> _sub;
+  Timer? _tick;
+  String _status = 'notStarted';
+  DateTime? _phaseStart;
+  int _persistedElapsed = 0;
+  int _firstHalf = 45;
+  int _secondHalf = 45;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.fixtureRef.snapshots().listen(_onDoc);
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_status == 'firstHalf' || _status == 'secondHalf') setState(() {});
+    });
+  }
+
+  void _onDoc(DocumentSnapshot snap) {
+    if (!mounted) return;
+    if (!snap.exists) return;
+    final data = snap.data() as Map<String, dynamic>;
+    setState(() {
+      _status = data['matchStatus'] as String? ?? 'notStarted';
+      final phaseTs = data['phaseStart'] as Timestamp?;
+      _phaseStart = phaseTs?.toDate();
+      _persistedElapsed = (data['elapsedSeconds'] is num) ? (data['elapsedSeconds'] as num).toInt() : 0;
+      _firstHalf = (data['firstHalfDuration'] is num) ? (data['firstHalfDuration'] as num).toInt() : _firstHalf;
+      _secondHalf = (data['secondHalfDuration'] is num) ? (data['secondHalfDuration'] as num).toInt() : _secondHalf;
+    });
+
+    if (widget.isHost && (_status == 'firstHalf' || _status == 'secondHalf')) {
+      _startHostMonitorIfNeeded();
+    }
+  }
+
+  Timer? _hostMonitor;
+  void _startHostMonitorIfNeeded() {
+    if (_hostMonitor != null) return;
+
+    _hostMonitor = Timer.periodic(const Duration(seconds: 1), (t) async {
+      if (!mounted) {
+        t.cancel();
+        _hostMonitor = null;
+        return;
+      }
+      final snap = await widget.fixtureRef.get();
+      if (!snap.exists) {
+        t.cancel();
+        _hostMonitor = null;
+        return;
+      }
+      final doc = snap.data() as Map<String, dynamic>;
+      final currentStatus = doc['matchStatus'] as String? ?? 'notStarted';
+      final phaseTs = doc['phaseStart'] as Timestamp?;
+      final phaseStartLocal = phaseTs?.toDate();
+      final persisted = (doc['elapsedSeconds'] is num) ? (doc['elapsedSeconds'] as num).toInt() : 0;
+      final firstTarget = _firstHalf * 60;
+      final totalTarget = (_firstHalf + _secondHalf) * 60;
+
+      int elapsedNow = persisted;
+      if (phaseStartLocal != null && (currentStatus == 'firstHalf' || currentStatus == 'secondHalf')) {
+        final added = DateTime.now().difference(phaseStartLocal).inSeconds;
+        elapsedNow = (persisted + added).clamp(0, totalTarget);
+      }
+
+      if (currentStatus == 'firstHalf' && elapsedNow >= firstTarget) {
+        try {
+          await widget.fixtureRef.update({
+            'matchStatus': 'halfTime',
+            'elapsedSeconds': firstTarget,
+            'phaseStart': FieldValue.delete(),
+          });
+        } catch (_) {}
+        t.cancel();
+        _hostMonitor = null;
+        return;
+      }
+
+      if (currentStatus == 'secondHalf' && elapsedNow >= totalTarget) {
+        try {
+          await widget.fixtureRef.update({
+            'matchStatus': 'fullTime',
+            'elapsedSeconds': totalTarget,
+          });
+        } catch (_) {}
+        t.cancel();
+        _hostMonitor = null;
+        return;
+      }
+
+      if (currentStatus != _status) {
+        t.cancel();
+        _hostMonitor = null;
+        return;
+      }
+    });
+  }
+
+  int _computeDisplayElapsedSeconds() {
+    final persisted = _persistedElapsed;
+    if ((_status == 'firstHalf' || _status == 'secondHalf') && _phaseStart != null) {
+      final added = DateTime.now().difference(_phaseStart!).inSeconds;
+      final totalTarget = (_firstHalf + _secondHalf) * 60;
+      return (persisted + added).clamp(0, totalTarget);
+    }
+    return persisted;
+  }
+
+  String _formatMMSS(int seconds) {
+    final m = seconds ~/ 60;
+    final s = seconds % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return '$mm:$ss';
+  }
+
+  @override
+  void dispose() {
+    _sub.cancel();
+    _tick?.cancel();
+    _hostMonitor?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final display = _computeDisplayElapsedSeconds();
+    String label;
+    if (_status == 'notStarted') label = 'Not started';
+    else if (_status == 'halfTime') label = 'Half Time';
+    else if (_status == 'fullTime') label = 'Full Time';
+    else if (_status == 'firstHalf') label = '1st Half';
+    else if (_status == 'secondHalf') label = '2nd Half';
+    else label = _status;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        Text(_formatMMSS(display), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+      ],
+    );
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "1019990178902",
+    "project_id": "footballfeverapp",
+    "storage_bucket": "footballfeverapp.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1019990178902:android:f37d8f2500effa9f440ff7",
+        "android_client_info": {
+          "package_name": "com.example.appdemo"
+        }  
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyATxpVZrlWcLV3J7QJqk0ZCB4dIp-dJF0A"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1019990178902:android:b6206c7dffe624ec440ff7",
+        "android_client_info": {
+          "package_name": "com.football.fever"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyATxpVZrlWcLV3J7QJqk0ZCB4dIp-dJF0A"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
