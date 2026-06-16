@@ -24,7 +24,7 @@ android {
 
         // <-- Bumped to 21 for flutter_image_compress
         
-        minSdk = 23
+        minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName

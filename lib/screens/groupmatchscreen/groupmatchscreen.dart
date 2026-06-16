@@ -238,7 +238,7 @@ class _GroupMatchScreenState extends State<GroupMatchScreen> {
         .snapshots();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Group Matches')),
+     
       body: SafeArea(
         child: StreamBuilder<QuerySnapshot>(
           stream: matchesStream,

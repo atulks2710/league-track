@@ -1,1 +1,39 @@
-{"flutter":{"platforms":{"android":{"default":{"projectId":"footballfeverapp","appId":"1:1019990178902:android:f37d8f2500effa9f440ff7","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"footballfeverapp","configurations":{"android":"1:1019990178902:android:f37d8f2500effa9f440ff7","ios":"1:1019990178902:ios:c0a98bf5d5908f9e440ff7","macos":"1:1019990178902:ios:c0a98bf5d5908f9e440ff7","web":"1:1019990178902:web:b094d898d4387292440ff7","windows":"1:1019990178902:web:d00ca033f571cecf440ff7"}}}}}}
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "footballfeverapp",
+          "appId": "1:1019990178902:android:f37d8f2500effa9f440ff7",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "footballfeverapp",
+          "configurations": {
+            "android": "1:1019990178902:android:f37d8f2500effa9f440ff7",
+            "ios": "1:1019990178902:ios:c0a98bf5d5908f9e440ff7",
+            "macos": "1:1019990178902:ios:c0a98bf5d5908f9e440ff7",
+            "web": "1:1019990178902:web:b094d898d4387292440ff7",
+            "windows": "1:1019990178902:web:d00ca033f571cecf440ff7"
+          }
+        }
+      }
+    }
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}
