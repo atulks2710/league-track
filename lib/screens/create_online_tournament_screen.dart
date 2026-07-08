@@ -1,11 +1,12 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 class CreateOnlineTournamentScreen extends StatefulWidget {
   const CreateOnlineTournamentScreen({super.key});
@@ -183,13 +184,34 @@ class _CreateOnlineTournamentScreenState
   Future<String?> _uploadImageIfNeeded() async {
     if (_pickedImageBytes == null) return null;
 
-    final fileName = DateTime.now().millisecondsSinceEpoch.toString();
-    final ref = FirebaseStorage.instance
-        .ref()
-        .child('online_tournaments/$fileName');
+    const cloudName = 'dvrzhdeas';
+    const uploadPreset = 'football_app'; // change if your preset name is different
 
-    await ref.putData(_pickedImageBytes!);
-    return ref.getDownloadURL();
+    final uri = Uri.parse(
+      'https://api.cloudinary.com/v1_1/$cloudName/image/upload',
+    );
+
+    final request = http.MultipartRequest('POST', uri);
+    request.fields['upload_preset'] = uploadPreset;
+    request.fields['folder'] = 'online_tournaments';
+
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'file',
+        _pickedImageBytes!,
+        filename: _pickedImageName ?? 'tournament_banner.jpg',
+      ),
+    );
+
+    final response = await request.send();
+    final responseBody = await response.stream.bytesToString();
+
+    if (response.statusCode == 200) {
+      final data = jsonDecode(responseBody) as Map<String, dynamic>;
+      return data['secure_url'] as String?;
+    }
+
+    throw Exception('Cloudinary upload failed: ${response.statusCode} $responseBody');
   }
 
   void _showSuccessDialog(String code) {

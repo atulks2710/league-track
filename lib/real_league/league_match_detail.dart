@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 class LeagueMatchDetailScreen extends StatefulWidget {
@@ -25,32 +24,67 @@ class LeagueMatchDetailScreen extends StatefulWidget {
 }
 
 class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
+  final FirebaseFirestore _db = FirebaseFirestore.instance;
   late final DocumentReference<Map<String, dynamic>> _fixtureRef;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _matchSub;
 
   final TextEditingController _homeScoreCtrl = TextEditingController();
   final TextEditingController _awayScoreCtrl = TextEditingController();
-
   final FocusNode _homeScoreFocus = FocusNode();
   final FocusNode _awayScoreFocus = FocusNode();
 
   final Map<String, int> _homeMetrics = {};
   final Map<String, int> _awayMetrics = {};
 
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
+  final ValueNotifier<int> _clockTick = ValueNotifier<int>(0);
 
   Timer? _ticker;
   bool isHost = false;
   bool _initialized = false;
   bool _pointsApplyTriggered = false;
   bool _busyTransition = false;
+  bool _loadingDoc = true;
+  bool _voiceEnabled = true;
 
   Map<String, dynamic> _latestData = {};
+  List<Map<String, dynamic>> _goalEvents = [];
+  String _teamHome = 'Home';
+  String _teamAway = 'Away';
+  String? _winnerTeam;
+  String? _manOfTheMatch;
+  bool _ended = false;
+  bool _detailsExpanded = true;
+
+  Duration _elapsed = Duration.zero;
+  Duration _baseElapsed = Duration.zero;
+
+  int _firstHalfMin = 0;
+  int _secondHalfMin = 0;
+  int _extraFirstMin = 0;
+  int _extraSecondMin = 0;
+
+  String _halfState = 'notStarted';
+  int? _penaltyA;
+  int? _penaltyB;
+
+  bool _pulseHome = false;
+  bool _pulseAway = false;
+
+  static const Color _bg = Color(0xFF07111F);
+  static const Color _card = Color(0xFF101C2C);
+  static const Color _card2 = Color(0xFF16253A);
+  static const Color _accent = Color(0xFF00E5FF);
+  static const Color _gold = Color(0xFFFFD54F);
+  static const Color _danger = Color(0xFFFF1744);
+  static const Color _success = Color(0xFF00E676);
+  static const Color _violet = Color(0xFF7C4DFF);
+  static const Color _softBlue = Color(0xFF4DD0E1);
 
   @override
   void initState() {
     super.initState();
 
-    _fixtureRef = _db
+    _fixtureRef = FirebaseFirestore.instance
         .collection('tournaments')
         .doc(widget.tournamentId)
         .collection('fixtures')
@@ -60,16 +94,20 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     final creatorId = widget.tournamentData['creatorId'] as String? ?? '';
     isHost = uid.isNotEmpty && uid == creatorId;
 
+    _matchSub = _fixtureRef.snapshots().listen(_onMatchUpdate);
+
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
-      setState(() {});
+      _clockTick.value++;
       _autoAdvanceIfNeeded();
     });
   }
 
   @override
   void dispose() {
+    _matchSub?.cancel();
     _ticker?.cancel();
+    _clockTick.dispose();
     _homeScoreCtrl.dispose();
     _awayScoreCtrl.dispose();
     _homeScoreFocus.dispose();
@@ -96,46 +134,8 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 
-  String _statusLabel(String status) {
-    switch (status) {
-      case 'firstHalf':
-        return '1st Half';
-      case 'secondHalf':
-        return '2nd Half';
-      case 'halfTime':
-        return 'Half Time';
-      case 'fullTime':
-        return 'Full Time';
-      case 'notStarted':
-      default:
-        return 'Upcoming';
-    }
-  }
-
-  Color _statusColor(String status) {
-    switch (status) {
-      case 'firstHalf':
-      case 'secondHalf':
-        return const Color(0xFFFF1744);
-      case 'halfTime':
-        return const Color(0xFFFFD54F);
-      case 'fullTime':
-        return const Color(0xFF00E676);
-      case 'notStarted':
-      default:
-        return const Color(0xFF8A94B8);
-    }
-  }
-
   bool _isRunning(String status) {
-    return status == 'firstHalf' ||
-        status == 'secondHalf' ||
-        status == 'halfTime';
-  }
-
-  int _currentMatchMinute(Map<String, dynamic> data) {
-    final seconds = _computeDisplayElapsed(data);
-    return (seconds ~/ 60) + 1;
+    return status == 'firstHalf' || status == 'secondHalf' || status == 'halfTime';
   }
 
   int _computeDisplayElapsed(Map<String, dynamic> data) {
@@ -161,48 +161,1387 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     return persisted;
   }
 
-  void _syncLocalState(Map<String, dynamic> data) {
-    _latestData = data;
+  String _statusLabel(String status) {
+    switch (status) {
+      case 'firstHalf':
+        return '1st Half';
+      case 'secondHalf':
+        return '2nd Half';
+      case 'halfTime':
+        return 'Half Time';
+      case 'fullTime':
+        return 'Full Time';
+      case 'notStarted':
+      default:
+        return 'Upcoming';
+    }
+  }
 
+  Color _statusColor(String status) {
+    switch (status) {
+      case 'firstHalf':
+      case 'secondHalf':
+        return _danger;
+      case 'halfTime':
+        return _gold;
+      case 'fullTime':
+        return _success;
+      case 'notStarted':
+      default:
+        return const Color(0xFF8A94B8);
+    }
+  }
+
+  void _syncControllers(Map<String, dynamic> data) {
     final curHome = _toInt(data['scoreHome']);
     final curAway = _toInt(data['scoreAway']);
 
-    if (!_homeScoreFocus.hasFocus &&
-        _homeScoreCtrl.text != curHome.toString()) {
+    if (!_homeScoreFocus.hasFocus && _homeScoreCtrl.text != curHome.toString()) {
       _homeScoreCtrl.text = curHome.toString();
     }
-    if (!_awayScoreFocus.hasFocus &&
-        _awayScoreCtrl.text != curAway.toString()) {
+    if (!_awayScoreFocus.hasFocus && _awayScoreCtrl.text != curAway.toString()) {
       _awayScoreCtrl.text = curAway.toString();
     }
 
-    _homeMetrics.clear();
-    _homeMetrics.addAll(
-      ((data['metricsHome'] as Map<String, dynamic>?) ?? {}).map(
+    _homeMetrics
+      ..clear()
+      ..addAll(((data['metricsHome'] as Map<String, dynamic>?) ?? {}).map(
         (key, value) => MapEntry(key, _toInt(value)),
-      ),
-    );
+      ));
 
-    _awayMetrics.clear();
-    _awayMetrics.addAll(
-      ((data['metricsAway'] as Map<String, dynamic>?) ?? {}).map(
+    _awayMetrics
+      ..clear()
+      ..addAll(((data['metricsAway'] as Map<String, dynamic>?) ?? {}).map(
         (key, value) => MapEntry(key, _toInt(value)),
-      ),
-    );
-
-    _initialized = true;
+      ));
   }
 
-  String _teamNameForSide(Map<String, dynamic> data, String side) {
-    if (side == 'home') return data['teamHome'] as String? ?? 'Home';
-    return data['teamAway'] as String? ?? 'Away';
-  }
-
-  String? _teamIdForSide(Map<String, dynamic> data, String side) {
-    if (side == 'home') {
-      return (data['teamHomeId'] as String?) ?? (data['teamHome'] as String?);
+  void _onMatchUpdate(DocumentSnapshot<Map<String, dynamic>> snap) {
+    if (!snap.exists) {
+      if (!mounted) return;
+      setState(() => _loadingDoc = false);
+      return;
     }
-    return (data['teamAwayId'] as String?) ?? (data['teamAway'] as String?);
+
+    final data = snap.data() ?? {};
+    final status = data['matchStatus'] as String? ?? 'notStarted';
+    final phaseTs = data['phaseStart'] as Timestamp?;
+
+    if (!mounted) return;
+    setState(() {
+      _loadingDoc = false;
+      _latestData = data;
+      _teamHome = (data['teamHome'] ?? '').toString().trim().isEmpty
+          ? 'Home'
+          : data['teamHome'].toString();
+      _teamAway = (data['teamAway'] ?? '').toString().trim().isEmpty
+          ? 'Away'
+          : data['teamAway'].toString();
+      _winnerTeam = (data['winner'] ?? '').toString().trim().isEmpty
+          ? null
+          : data['winner'].toString();
+      _manOfTheMatch = (data['manOfTheMatch'] ?? '').toString().trim().isEmpty
+          ? null
+          : data['manOfTheMatch'].toString();
+      _ended = data['isEnded'] as bool? ?? data['ended'] as bool? ?? false;
+      _firstHalfMin = data['firstHalfDuration'] as int? ?? 45;
+      _secondHalfMin = data['secondHalfDuration'] as int? ?? 45;
+      _extraFirstMin = data['extraFirstMin'] as int? ?? 0;
+      _extraSecondMin = data['extraSecondMin'] as int? ?? 0;
+      _halfState = status;
+      _penaltyA = data['penaltyA'] as int?;
+      _penaltyB = data['penaltyB'] as int?;
+      _goalEvents = ((data['goalEvents'] as List<dynamic>?) ?? [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList()
+        ..sort((a, b) {
+          final ta = _toInt(a['minute']);
+          final tb = _toInt(b['minute']);
+          return ta.compareTo(tb);
+        });
+
+      _syncControllers(data);
+
+      if (!_ended && phaseTs != null && _halfState.contains('Running')) {
+        switch (_halfState) {
+          case 'secondRunning':
+            _baseElapsed = Duration(minutes: _firstHalfMin);
+            break;
+          case 'extra1Running':
+            _baseElapsed = Duration(minutes: _firstHalfMin + _secondHalfMin);
+            break;
+          case 'extra2Running':
+            _baseElapsed = Duration(
+              minutes: _firstHalfMin + _secondHalfMin + _extraFirstMin,
+            );
+            break;
+          default:
+            _baseElapsed = Duration.zero;
+        }
+        _startTicker(phaseTs.toDate());
+      } else {
+        _ticker?.cancel();
+        if (_halfState == 'firstDone') {
+          _elapsed = Duration(minutes: _firstHalfMin);
+        } else if (_halfState == 'secondDone') {
+          _elapsed = Duration(minutes: _firstHalfMin + _secondHalfMin);
+        } else if (_halfState == 'extra1Done') {
+          _elapsed = Duration(
+            minutes: _firstHalfMin + _secondHalfMin + _extraFirstMin,
+          );
+        } else if (_halfState == 'extra2Done') {
+          _elapsed = Duration(
+            minutes: _firstHalfMin + _secondHalfMin + _extraFirstMin + _extraSecondMin,
+          );
+        }
+      }
+
+      _initialized = true;
+    });
+  }
+
+  void _startTicker(DateTime start) {
+    _ticker?.cancel();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+
+      final diff = DateTime.now().difference(start);
+      final total = _baseElapsed + diff;
+      _elapsed = total;
+      _clockTick.value++;
+
+      if (_busyTransition) return;
+
+      if (_halfState == 'firstRunning' &&
+          total >= Duration(minutes: _firstHalfMin)) {
+        _busyTransition = true;
+        t.cancel();
+        _fixtureRef.update({'matchStatus': 'halfTime'}).whenComplete(() {
+          _busyTransition = false;
+        });
+      } else if (_halfState == 'secondRunning' &&
+          total >= Duration(minutes: _firstHalfMin + _secondHalfMin)) {
+        _busyTransition = true;
+        t.cancel();
+        _fixtureRef.update({'matchStatus': 'fullTime'}).whenComplete(() async {
+          _busyTransition = false;
+          await _applyFinalResultToPointsTable();
+        });
+      } else if (_halfState == 'extra1Running' &&
+          total >= Duration(
+            minutes: _firstHalfMin + _secondHalfMin + _extraFirstMin,
+          )) {
+        _busyTransition = true;
+        t.cancel();
+        _fixtureRef.update({'matchStatus': 'extra1Done'}).whenComplete(() {
+          _busyTransition = false;
+        });
+      } else if (_halfState == 'extra2Running' &&
+          total >= Duration(
+            minutes: _firstHalfMin +
+                _secondHalfMin +
+                _extraFirstMin +
+                _extraSecondMin,
+          )) {
+        _busyTransition = true;
+        t.cancel();
+        _fixtureRef.update({'matchStatus': 'fullTime'}).whenComplete(() async {
+          _busyTransition = false;
+          await _applyFinalResultToPointsTable();
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final metricsConfig =
+        widget.tournamentData['tournamentMetrics'] as Map<String, dynamic>? ?? {};
+
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: _loadingDoc
+            ? const Center(child: CircularProgressIndicator())
+            : Column(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 108),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildTopHeader(),
+                          const SizedBox(height: 14),
+                          _buildScoreboardCard(metricsConfig),
+                          const SizedBox(height: 14),
+                          _buildMetricsCard(metricsConfig),
+                          const SizedBox(height: 14),
+                          _buildSummaryCard(),
+                          const SizedBox(height: 14),
+                          if (_manOfTheMatch != null) ...[
+                            _buildMotmCard(),
+                            const SizedBox(height: 14),
+                          ],
+                          if (_winnerTeam != null) ...[
+                            _buildWinnerCard(),
+                            const SizedBox(height: 14),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  _buildBottomBar(),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildTopHeader() {
+    final title = widget.tournamentData['name'] as String? ?? 'League Match';
+    final teamsRequired = widget.tournamentData['teamsRequired']?.toString() ?? '-';
+    final format = widget.tournamentData['tournamentFormat']?.toString() ?? 'League';
+    final location = [
+      widget.tournamentData['district']?.toString() ?? '',
+      widget.tournamentData['state']?.toString() ?? '',
+    ].where((e) => e.trim().isNotEmpty).join(', ');
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(28),
+        gradient: LinearGradient(
+          colors: [
+            const Color(0xFF101C2C).withOpacity(0.96),
+            const Color(0xFF0B1624).withOpacity(0.96),
+          ],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.30),
+            blurRadius: 22,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () => Navigator.maybePop(context),
+                  child: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.white.withOpacity(0.08),
+                      border: Border.all(color: Colors.white.withOpacity(0.10)),
+                    ),
+                    child: const Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      _accent.withOpacity(0.34),
+                      _accent.withOpacity(0.10),
+                    ],
+                  ),
+                  border: Border.all(color: _accent.withOpacity(0.18)),
+                ),
+                child: const Icon(
+                  Icons.emoji_events_outlined,
+                  color: Colors.white,
+                  size: 28,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.bebasNeue(
+                        fontSize: 34,
+                        height: 0.95,
+                        letterSpacing: 1.4,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      location.isEmpty ? 'League Tournament' : location,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white70,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              _statusBadge(
+                label: _statusLabel(_halfState),
+                color: _statusColor(_halfState),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              _topChip(Icons.groups_rounded, '$teamsRequired Teams', _accent),
+              const SizedBox(width: 8),
+              _topChip(Icons.flag_circle_outlined, format, _gold),
+              const SizedBox(width: 8),
+              ValueListenableBuilder<int>(
+                valueListenable: _clockTick,
+                builder: (_, __, ___) {
+                  final status = _latestData['matchStatus'] as String? ?? 'notStarted';
+                  final timerLabel = status == 'notStarted'
+                      ? 'VS'
+                      : status == 'halfTime'
+                          ? 'Half Time'
+                          : status == 'fullTime'
+                              ? 'Full Time'
+                              : _formatMMSS(_computeDisplayElapsed(_latestData));
+                  return _topChip(Icons.schedule_rounded, timerLabel, _success);
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.05),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white.withOpacity(0.08)),
+            ),
+            child: Row(
+              children: [
+                TweenAnimationBuilder<double>(
+                  tween: Tween<double>(begin: 0.88, end: 1.0),
+                  duration: const Duration(milliseconds: 700),
+                  curve: Curves.easeInOut,
+                  builder: (context, value, child) {
+                    return Transform.scale(
+                      scale: (_halfState.contains('Running')) ? value : 1.0,
+                      child: child,
+                    );
+                  },
+                  child: Container(
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      color: _halfState.contains('Running') ? _success : _gold,
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: (_halfState.contains('Running') ? _success : _gold)
+                              .withOpacity(0.28),
+                          blurRadius: 16,
+                          spreadRadius: 2,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _halfState.contains('Running')
+                        ? 'Live fixtures are moving in real time'
+                        : _ended
+                            ? 'The match is complete'
+                            : 'Tap start to begin the match',
+                    style: GoogleFonts.montserrat(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _topChip(IconData icon, String label, Color color) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.white.withOpacity(0.06),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: Colors.white.withOpacity(0.08)),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: color, size: 14),
+            const SizedBox(width: 7),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.montserrat(
+                  color: Colors.white,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _statusBadge({required String label, required Color color}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.14),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withOpacity(0.22)),
+      ),
+      child: Text(
+        label,
+        style: GoogleFonts.montserrat(
+          fontSize: 10,
+          fontWeight: FontWeight.w800,
+          color: Colors.white,
+          letterSpacing: 1.0,
+        ),
+      ),
+    );
+  }
+
+  Widget _scoreBubble(int score, {required bool pulse}) {
+    return AnimatedScale(
+      scale: pulse ? 1.16 : 1.0,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutBack,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        width: 60,
+        height: 60,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: pulse ? Colors.white.withOpacity(0.14) : Colors.white.withOpacity(0.06),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: pulse ? _gold.withOpacity(0.55) : Colors.white.withOpacity(0.08),
+            width: pulse ? 1.6 : 1.0,
+          ),
+          boxShadow: pulse
+              ? [
+                  BoxShadow(
+                    color: _gold.withOpacity(0.35),
+                    blurRadius: 20,
+                    spreadRadius: 1,
+                  ),
+                ]
+              : null,
+        ),
+        child: Text(
+          '$score',
+          style: GoogleFonts.bebasNeue(
+            fontSize: 30,
+            color: Colors.white,
+            letterSpacing: 1.0,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _plusButton({required VoidCallback onTap}) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          width: 36,
+          height: 36,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: _success.withOpacity(0.12),
+            border: Border.all(color: _success.withOpacity(0.22)),
+          ),
+          child: const Icon(Icons.add_rounded, color: _success, size: 18),
+        ),
+      ),
+    );
+  }
+
+  String _goalEventText(Map<String, dynamic> event) {
+    final minute = _toInt(event['minute']);
+    final scorer = (event['scorer'] ?? '').toString().trim();
+    final penalty = event['type']?.toString() == 'penalty';
+    final ownGoal = event['type']?.toString() == 'ownGoal';
+    final suffix = penalty
+        ? ' (p)'
+        : ownGoal
+            ? ' (OG)'
+            : '';
+    return scorer.isEmpty ? "$minute'$suffix" : "$minute' $scorer$suffix";
+  }
+
+  Color _goalEventColor(Map<String, dynamic> event) {
+    final type = event['type']?.toString() ?? 'normal';
+    if (type == 'ownGoal') return _danger;
+    if (type == 'penalty') return _gold;
+    return _softBlue;
+  }
+
+  Widget _teamGoalList(String teamName) {
+    final list = _goalEvents.where((e) => (e['team'] ?? '').toString() == teamName).toList();
+    if (list.isEmpty) {
+      return Text(
+        'No goals yet',
+        style: GoogleFonts.montserrat(
+          color: Colors.white54,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w500,
+        ),
+      );
+    }
+
+    final limited = list.length > 4 ? list.take(4).toList() : list;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final event in limited)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              _goalEventText(event),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: GoogleFonts.montserrat(
+                fontSize: 11.4,
+                color: _goalEventColor(event),
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        if (list.length > 4)
+          Text(
+            '+${list.length - 4} more',
+            style: GoogleFonts.montserrat(
+              fontSize: 11,
+              color: Colors.white54,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildScoreboardCard(Map<String, dynamic> metricsConfig) {
+    final scoreHome = _toInt(_homeScoreCtrl.text);
+    final scoreAway = _toInt(_awayScoreCtrl.text);
+    final status = _latestData['matchStatus'] as String? ?? 'notStarted';
+    final live = _isRunning(status);
+    final timerLabel = status == 'notStarted'
+        ? 'VS'
+        : status == 'halfTime'
+            ? 'HALF TIME'
+            : status == 'fullTime'
+                ? 'FULL TIME'
+                : _formatMMSS(_computeDisplayElapsed(_latestData));
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(28),
+        gradient: LinearGradient(
+          colors: [
+            const Color(0xFF101C2C).withOpacity(0.97),
+            const Color(0xFF0B1624).withOpacity(0.97),
+          ],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        boxShadow: [
+          BoxShadow(
+            color: live ? _danger.withOpacity(0.16) : _accent.withOpacity(0.10),
+            blurRadius: 28,
+            spreadRadius: 1.2,
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              _statusBadge(label: live ? 'LIVE' : _ended ? 'FULL TIME' : 'MATCH', color: live ? _danger : _accent),
+              const SizedBox(width: 8),
+              _statusBadge(
+                label: _penaltyA != null && _penaltyB != null ? 'PENALTIES' : _statusLabel(_halfState),
+                color: _penaltyA != null && _penaltyB != null ? _violet : _gold,
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (isHost) ...[
+                          _plusButton(onTap: () => _handleGoalTap(isTeamA: true)),
+                          const SizedBox(width: 8),
+                        ],
+                        Expanded(
+                          child: Text(
+                            _teamHome,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.bebasNeue(
+                              color: Colors.white,
+                              fontSize: 30,
+                              height: 0.95,
+                              letterSpacing: 1.2,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    _scoreBubble(scoreHome, pulse: _pulseHome),
+                    const SizedBox(height: 10),
+                    _teamGoalList(_teamHome),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.06),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      timerLabel,
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'VS',
+                    style: GoogleFonts.montserrat(
+                      color: live ? _danger : Colors.white54,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  if (_penaltyA != null && _penaltyB != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Pen ${_penaltyA!} - ${_penaltyB!}',
+                      style: GoogleFonts.montserrat(
+                        color: _violet,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _teamAway,
+                            maxLines: 2,
+                            textAlign: TextAlign.right,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.bebasNeue(
+                              color: Colors.white,
+                              fontSize: 30,
+                              height: 0.95,
+                              letterSpacing: 1.2,
+                            ),
+                          ),
+                        ),
+                        if (isHost) ...[
+                          const SizedBox(width: 8),
+                          _plusButton(onTap: () => _handleGoalTap(isTeamA: false)),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    _scoreBubble(scoreAway, pulse: _pulseAway),
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: _teamGoalList(_teamAway),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.05),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: Colors.white.withOpacity(0.08)),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  live ? Icons.circle : Icons.circle_outlined,
+                  size: 12,
+                  color: live ? _success : Colors.white54,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    live
+                        ? 'Live fixtures are moving in real time'
+                        : _ended
+                            ? 'The match is complete'
+                            : 'Tap start to begin the match',
+                    style: GoogleFonts.montserrat(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _miniMetricRow(String metric, {required bool showHostActions}) {
+    final aKey = '${metric}A';
+    final bKey = '${metric}B';
+    final aVal = _homeMetrics[aKey] ?? 0;
+    final bVal = _awayMetrics[bKey] ?? 0;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.04),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withOpacity(0.06)),
+      ),
+      child: Row(
+        children: [
+          if (showHostActions)
+            _smallPlusButton(onTap: () => _incrementMetric(metric, true)),
+          if (showHostActions) const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _teamHome,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 11.2,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Container(
+                  height: 42,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.06),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    '$aVal',
+                    style: GoogleFonts.bebasNeue(
+                      fontSize: 24,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Text(
+              metric,
+              style: GoogleFonts.montserrat(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  _teamAway,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 11.2,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Container(
+                  height: 42,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.06),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    '$bVal',
+                    style: GoogleFonts.bebasNeue(
+                      fontSize: 24,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (showHostActions) const SizedBox(width: 8),
+          if (showHostActions)
+            _smallPlusButton(onTap: () => _incrementMetric(metric, false)),
+        ],
+      ),
+    );
+  }
+
+  Widget _smallPlusButton({required VoidCallback onTap}) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Container(
+          width: 28,
+          height: 28,
+          decoration: BoxDecoration(
+            color: Colors.white.withOpacity(0.08),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: Colors.white.withOpacity(0.08)),
+          ),
+          child: const Icon(Icons.add, color: Colors.white, size: 18),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetricsCard(Map<String, dynamic> metricsConfig) {
+    final metrics = metricsConfig.entries.where((e) => e.value == true).map((e) => e.key).toList();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101C2C).withOpacity(0.96),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _accent.withOpacity(0.14),
+                ),
+                child: const Icon(Icons.analytics_outlined, color: _accent, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Match Metrics',
+                      style: GoogleFonts.bebasNeue(
+                        fontSize: 26,
+                        color: Colors.white,
+                        letterSpacing: 1.2,
+                      ),
+                    ),
+                    Text(
+                      isHost ? 'Host controls enabled' : 'View only',
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (isHost)
+                TextButton(
+                  onPressed: _saveScoreAndMetrics,
+                  child: Text(
+                    'SAVE STATS',
+                    style: GoogleFonts.montserrat(
+                      fontWeight: FontWeight.w800,
+                      color: _gold,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (metrics.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                'No stats enabled for this tournament.',
+                style: GoogleFonts.montserrat(
+                  color: Colors.white70,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            )
+          else
+            ...metrics.map(
+              (metric) => _miniMetricRow(metric, showHostActions: isHost && !_ended),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSummaryCard() {
+    final status = _latestData['matchStatus'] as String? ?? 'notStarted';
+    final scoreHome = _toInt(_homeScoreCtrl.text);
+    final scoreAway = _toInt(_awayScoreCtrl.text);
+    final timerText = status == 'notStarted'
+        ? '--:--'
+        : status == 'halfTime'
+            ? 'Half Time'
+            : status == 'fullTime'
+                ? 'Full Time'
+                : _formatMMSS(_computeDisplayElapsed(_latestData));
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101C2C).withOpacity(0.96),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _accent.withOpacity(0.14),
+                ),
+                child: const Icon(Icons.info_outline_rounded, color: _accent, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Match Summary',
+                      style: GoogleFonts.bebasNeue(
+                        fontSize: 26,
+                        color: Colors.white,
+                        letterSpacing: 1.2,
+                      ),
+                    ),
+                    Text(
+                      'Quick live information',
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.05),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: Colors.white.withOpacity(0.08)),
+            ),
+            child: Column(
+              children: [
+                _summaryRow('Status', _statusLabel(status), Icons.flag_rounded, _statusColor(status)),
+                const SizedBox(height: 8),
+                _summaryRow('Timer', timerText, Icons.schedule_rounded, _gold),
+                if (_winnerTeam != null) ...[
+                  const SizedBox(height: 8),
+                  _summaryRow('Winner', _winnerTeam!, Icons.emoji_events_outlined, _success),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _summaryRow(String label, String value, IconData icon, Color color) {
+    return Row(
+      children: [
+        Icon(icon, color: color, size: 16),
+        const SizedBox(width: 8),
+        SizedBox(
+          width: 72,
+          child: Text(
+            label,
+            style: GoogleFonts.montserrat(
+              color: Colors.white70,
+              fontWeight: FontWeight.w700,
+              fontSize: 11,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            value,
+            textAlign: TextAlign.right,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.montserrat(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+              fontSize: 12.5,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMotmCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101C2C).withOpacity(0.96),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _gold.withOpacity(0.18),
+            ),
+            child: const Icon(Icons.star_rounded, color: Colors.white),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Man of the Match',
+                  style: GoogleFonts.bebasNeue(
+                    fontSize: 26,
+                    color: Colors.white,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _manOfTheMatch!,
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white70,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWinnerCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101C2C).withOpacity(0.96),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: _success.withOpacity(0.18)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _success.withOpacity(0.18),
+            ),
+            child: const Icon(Icons.emoji_events, color: Colors.white),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Winner',
+                  style: GoogleFonts.bebasNeue(
+                    fontSize: 26,
+                    color: Colors.white,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _winnerTeam!,
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white70,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomBar() {
+    if (!isHost) return const SizedBox.shrink();
+
+    final status = _latestData['matchStatus'] as String? ?? 'notStarted';
+    final scoreA = _toInt(_homeScoreCtrl.text);
+    final scoreB = _toInt(_awayScoreCtrl.text);
+
+    Widget mainButton;
+    if (status == 'notStarted') {
+      mainButton = _actionButton(
+        label: 'Start Match',
+        icon: Icons.play_arrow_rounded,
+        color: _accent,
+        foreground: Colors.black,
+        onPressed: _promptDurations,
+      );
+    } else if (status == 'halfTime') {
+      mainButton = _actionButton(
+        label: 'Start 2nd Half',
+        icon: Icons.skip_next_rounded,
+        color: _accent,
+        foreground: Colors.black,
+        onPressed: _startSecondHalf,
+      );
+    } else if (status == 'secondHalf' && scoreA == scoreB) {
+      mainButton = _actionButton(
+        label: 'Start ET',
+        icon: Icons.play_arrow_rounded,
+        color: _gold,
+        foreground: Colors.black,
+        onPressed: _startExtraTime,
+      );
+    } else if (status == 'firstHalf' || status == 'secondHalf') {
+      mainButton = _actionButton(
+        label: 'Finish',
+        icon: Icons.flag_rounded,
+        color: _gold,
+        foreground: Colors.black,
+        onPressed: _finishMatch,
+      );
+    } else {
+      mainButton = _actionButton(
+        label: 'Match Finished',
+        icon: Icons.check_circle_outline,
+        color: Colors.white.withOpacity(0.10),
+        foreground: Colors.white,
+        onPressed: null,
+      );
+    }
+
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.all(12),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0B1624).withOpacity(0.98),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: Colors.white.withOpacity(0.08)),
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 500;
+            if (narrow) {
+              return Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _actionButton(
+                          label: 'Save Stats',
+                          icon: Icons.save_outlined,
+                          color: Colors.white.withOpacity(0.08),
+                          foreground: Colors.white,
+                          onPressed: _saveScoreAndMetrics,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(child: mainButton),
+                    ],
+                  ),
+                ],
+              );
+            }
+
+            return Row(
+              children: [
+                Expanded(
+                  child: _actionButton(
+                    label: 'Save Stats',
+                    icon: Icons.save_outlined,
+                    color: Colors.white.withOpacity(0.08),
+                    foreground: Colors.white,
+                    onPressed: _saveScoreAndMetrics,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: mainButton),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _actionButton({
+    required String label,
+    required IconData icon,
+    required Color color,
+    required Color foreground,
+    required VoidCallback? onPressed,
+  }) {
+    return SizedBox(
+      height: 50,
+      child: ElevatedButton.icon(
+        onPressed: onPressed,
+        icon: Icon(icon, size: 18),
+        label: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: GoogleFonts.montserrat(
+            fontSize: 12,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.3,
+          ),
+        ),
+        style: ElevatedButton.styleFrom(
+          elevation: 0,
+          backgroundColor: color,
+          foregroundColor: foreground,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _saveScoreAndMetrics() async {
@@ -241,7 +1580,7 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
         barrierDismissible: false,
         builder: (ctx) {
           return AlertDialog(
-            backgroundColor: const Color(0xFF101C2C),
+            backgroundColor: _card,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(20),
             ),
@@ -265,34 +1604,22 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
                   TextFormField(
                     controller: firstCtrl,
                     style: const TextStyle(color: Colors.white),
-                    decoration: const InputDecoration(
-                      labelText: 'First Half Duration (min)',
-                      labelStyle: TextStyle(color: Colors.white70),
-                      border: OutlineInputBorder(),
-                    ),
+                    decoration: _inputDecoration('First Half Duration (min)'),
                     keyboardType: TextInputType.number,
                     validator: (v) {
                       final n = int.tryParse(v ?? '');
-                      return (n == null || n <= 0)
-                          ? 'Enter a positive number'
-                          : null;
+                      return (n == null || n <= 0) ? 'Enter a positive number' : null;
                     },
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: secondCtrl,
                     style: const TextStyle(color: Colors.white),
-                    decoration: const InputDecoration(
-                      labelText: 'Second Half Duration (min)',
-                      labelStyle: TextStyle(color: Colors.white70),
-                      border: OutlineInputBorder(),
-                    ),
+                    decoration: _inputDecoration('Second Half Duration (min)'),
                     keyboardType: TextInputType.number,
                     validator: (v) {
                       final n = int.tryParse(v ?? '');
-                      return (n == null || n <= 0)
-                          ? 'Enter a positive number'
-                          : null;
+                      return (n == null || n <= 0) ? 'Enter a positive number' : null;
                     },
                   ),
                 ],
@@ -362,14 +1689,83 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     }
   }
 
+  Future<void> _startExtraTime() async {
+    if (!isHost) return;
+
+    final snap = await _fixtureRef.get();
+    final doc = snap.data() as Map<String, dynamic>? ?? {};
+    final home = _toInt(doc['scoreHome']);
+    final away = _toInt(doc['scoreAway']);
+    if (home != away || _halfState != 'secondHalf') return;
+
+    final firstCtr = TextEditingController(text: '15');
+    final secondCtr = TextEditingController(text: '15');
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          backgroundColor: _card,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            'Set Extra Time Durations',
+            style: GoogleFonts.montserrat(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: firstCtr,
+                style: const TextStyle(color: Colors.white),
+                decoration: _inputDecoration('ET First Half (min)'),
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: secondCtr,
+                style: const TextStyle(color: Colors.white),
+                decoration: _inputDecoration('ET Second Half (min)'),
+                keyboardType: TextInputType.number,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Start ET'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+
+      final ef = int.tryParse(firstCtr.text.trim()) ?? 15;
+      final es = int.tryParse(secondCtr.text.trim()) ?? 15;
+      await _fixtureRef.update({
+        'extraFirstMin': ef,
+        'extraSecondMin': es,
+        'matchStatus': 'extra1Running',
+        'phaseStart': FieldValue.serverTimestamp(),
+      });
+    } finally {
+      firstCtr.dispose();
+      secondCtr.dispose();
+    }
+  }
+
   Future<void> _finishMatch() async {
     if (!isHost) return;
 
     try {
       final snap = await _fixtureRef.get();
       final data = snap.data() as Map<String, dynamic>? ?? {};
-      final totalTarget = ((_toInt(data['firstHalfDuration']) +
-                  _toInt(data['secondHalfDuration']))
+      final totalTarget = ((_toInt(data['firstHalfDuration']) + _toInt(data['secondHalfDuration']))
               .clamp(1, 1000)) *
           60;
 
@@ -402,27 +1798,16 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     if ((data['matchStatus'] as String? ?? '') != 'fullTime') return;
     if (data['pointsProcessed'] == true) return;
 
-    final homeTeamId =
-        (data['teamHomeId'] as String?) ?? (data['teamHome'] as String?);
-    final awayTeamId =
-        (data['teamAwayId'] as String?) ?? (data['teamAway'] as String?);
-
+    final homeTeamId = (data['teamHomeId'] as String?) ?? (data['teamHome'] as String?);
+    final awayTeamId = (data['teamAwayId'] as String?) ?? (data['teamAway'] as String?);
     if (homeTeamId == null || awayTeamId == null) return;
 
     final homeGoals = _toInt(data['scoreHome']);
     final awayGoals = _toInt(data['scoreAway']);
 
     await Future.wait([
-      _ensureTeamDoc(
-        widget.tournamentId,
-        homeTeamId,
-        data['teamHome'] as String? ?? homeTeamId,
-      ),
-      _ensureTeamDoc(
-        widget.tournamentId,
-        awayTeamId,
-        data['teamAway'] as String? ?? awayTeamId,
-      ),
+      _ensureTeamDoc(widget.tournamentId, homeTeamId, data['teamHome'] as String? ?? homeTeamId),
+      _ensureTeamDoc(widget.tournamentId, awayTeamId, data['teamAway'] as String? ?? awayTeamId),
     ]);
 
     int homePts = 0;
@@ -479,11 +1864,7 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     await _fixtureRef.update({'pointsProcessed': true});
   }
 
-  Future<void> _ensureTeamDoc(
-    String tournId,
-    String teamId,
-    String teamName,
-  ) async {
+  Future<void> _ensureTeamDoc(String tournId, String teamId, String teamName) async {
     final ref = _db
         .collection('tournaments')
         .doc(tournId)
@@ -517,6 +1898,7 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     required int pointsDelta,
     String? teamNameForMerge,
   }) async {
+    final FirebaseFirestore _db = FirebaseFirestore.instance;
     final ref = _db
         .collection('tournaments')
         .doc(tournId)
@@ -551,369 +1933,282 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     });
   }
 
-  Future<List<_TeamPlayerChoice>> _loadPlayersForTeam(
-    String teamId, {
-    String? fallbackTeamName,
-  }) async {
-    final joinedRef = _db
+  Future<List<_TeamPlayerChoice>> _loadPlayersForTeam(String teamName) async {
+    final q = await _db
         .collection('tournaments')
         .doc(widget.tournamentId)
         .collection('joinedTeams')
-        .doc(teamId);
+        .where('teamName', isEqualTo: teamName)
+        .limit(1)
+        .get();
 
-    DocumentSnapshot<Map<String, dynamic>> snap = await joinedRef.get();
+    if (q.docs.isEmpty) return [];
 
-    if (!snap.exists && fallbackTeamName != null) {
-      final q = await _db
-          .collection('tournaments')
-          .doc(widget.tournamentId)
-          .collection('joinedTeams')
-          .where('teamName', isEqualTo: fallbackTeamName)
-          .limit(1)
-          .get();
-
-      if (q.docs.isNotEmpty) {
-        snap = q.docs.first;
-      }
-    }
-
-    if (!snap.exists) return [];
-
-    final data = snap.data() ?? {};
+    final data = q.docs.first.data();
     final rawPlayers = data['players'] as List<dynamic>? ?? [];
 
     final players = <_TeamPlayerChoice>[];
     for (var i = 0; i < rawPlayers.length; i++) {
       final raw = rawPlayers[i];
       if (raw is Map<String, dynamic>) {
-        players.add(
-          _TeamPlayerChoice(
-            index: i,
-            name: raw['name']?.toString() ?? 'Player ${i + 1}',
-          ),
-        );
+        players.add(_TeamPlayerChoice(index: i, name: raw['name']?.toString() ?? 'Player ${i + 1}'));
       } else if (raw is Map) {
         final map = Map<String, dynamic>.from(raw.cast());
-        players.add(
-          _TeamPlayerChoice(
-            index: i,
-            name: map['name']?.toString() ?? 'Player ${i + 1}',
-          ),
-        );
+        players.add(_TeamPlayerChoice(index: i, name: map['name']?.toString() ?? 'Player ${i + 1}'));
       } else {
-        players.add(
-          _TeamPlayerChoice(index: i, name: 'Player ${i + 1}'),
-        );
+        players.add(_TeamPlayerChoice(index: i, name: 'Player ${i + 1}'));
       }
     }
 
     return players;
   }
 
-  Future<void> _incrementPlayerStat({
-    required String tournId,
-    required String teamId,
-    required int playerIndex,
-    required String field,
-    int incrementBy = 1,
-  }) async {
-    final ref = _db
-        .collection('tournaments')
-        .doc(tournId)
-        .collection('joinedTeams')
-        .doc(teamId);
-
-    await _db.runTransaction((tx) async {
-      final snap = await tx.get(ref);
-
-      if (!snap.exists) {
-        tx.set(ref, {'players': []}, SetOptions(merge: true));
-        return;
-      }
-
-      final data = snap.data() as Map<String, dynamic>? ?? {};
-      final rawPlayers = (data['players'] as List<dynamic>?) ?? [];
-
-      final players = <Map<String, dynamic>>[];
-      for (final p in rawPlayers) {
-        if (p is Map<String, dynamic>) {
-          players.add(Map<String, dynamic>.from(p));
-        } else if (p is Map) {
-          players.add(Map<String, dynamic>.from(p.cast()));
-        } else {
-          players.add(<String, dynamic>{});
-        }
-      }
-
-      if (playerIndex < 0 || playerIndex >= players.length) return;
-
-      final player = players[playerIndex];
-      final curRaw = player[field];
-      int cur = 0;
-      if (curRaw is int) {
-        cur = curRaw;
-      } else if (curRaw is num) {
-        cur = curRaw.toInt();
-      } else if (curRaw is String) {
-        cur = int.tryParse(curRaw) ??
-            (double.tryParse(curRaw)?.toInt() ?? 0);
-      }
-
-      player[field] = cur + incrementBy;
-      players[playerIndex] = player;
-
-      tx.update(ref, {'players': players});
-    });
+  Future<_GoalType?> _chooseGoalType() async {
+    return showDialog<_GoalType>(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: _card,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            'Choose Goal Type',
+            style: GoogleFonts.montserrat(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                onTap: () => Navigator.pop(ctx, _GoalType.normal),
+                leading: const Icon(Icons.sports_soccer, color: _success),
+                title: Text(
+                  'Normal Goal',
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              ListTile(
+                onTap: () => Navigator.pop(ctx, _GoalType.penalty),
+                leading: const Icon(Icons.sports, color: _gold),
+                title: Text(
+                  'Penalty Goal',
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              ListTile(
+                onTap: () => Navigator.pop(ctx, _GoalType.ownGoal),
+                leading: const Icon(Icons.error_outline, color: _danger),
+                title: Text(
+                  'Own Goal',
+                  style: GoogleFonts.montserrat(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
-  Future<_GoalPickResult?> _showGoalPickerDialog({
-    required String teamName,
+  Future<String?> _pickPlayerDialog({
+    required String title,
     required List<_TeamPlayerChoice> players,
-    required int defaultMinute,
+    bool allowSkip = false,
+    String skipLabel = 'No Assist',
   }) async {
-    if (players.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No players found in this team')),
-        );
-      }
+    if (players.isEmpty && !allowSkip) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No players found for this team')),
+      );
       return null;
     }
 
-    final minuteCtrl = TextEditingController(text: defaultMinute.toString());
-    int? scorerIndex;
-    int? assistIndex;
-
-    try {
-      return await showDialog<_GoalPickResult>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) {
-          return StatefulBuilder(
-            builder: (ctx, setLocal) {
-              return AlertDialog(
-                backgroundColor: const Color(0xFF101C2C),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                title: Text(
-                  'Add Goal — $teamName',
-                  style: GoogleFonts.montserrat(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                content: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      DropdownButtonFormField<int>(
-                        value: scorerIndex,
-                        isExpanded: true,
-                        dropdownColor: const Color(0xFF101C2C),
-                        decoration: const InputDecoration(
-                          labelText: 'Scorer',
-                          labelStyle: TextStyle(color: Colors.white70),
-                          border: OutlineInputBorder(),
-                        ),
-                        style: const TextStyle(color: Colors.white),
-                        items: players
-                            .map(
-                              (p) => DropdownMenuItem<int>(
-                                value: p.index,
-                                child: Text(p.name),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (v) => setLocal(() => scorerIndex = v),
-                      ),
-                      const SizedBox(height: 12),
-                      DropdownButtonFormField<int?>(
-                        value: assistIndex,
-                        isExpanded: true,
-                        dropdownColor: const Color(0xFF101C2C),
-                        decoration: const InputDecoration(
-                          labelText: 'Assist (optional)',
-                          labelStyle: TextStyle(color: Colors.white70),
-                          border: OutlineInputBorder(),
-                        ),
-                        style: const TextStyle(color: Colors.white),
-                        items: [
-                          const DropdownMenuItem<int?>(
-                            value: null,
-                            child: Text('None'),
-                          ),
-                          ...players.map(
-                            (p) => DropdownMenuItem<int?>(
-                              value: p.index,
-                              child: Text(p.name),
-                            ),
-                          ),
-                        ],
-                        onChanged: (v) => setLocal(() => assistIndex = v),
-                      ),
-                      const SizedBox(height: 12),
-                      TextFormField(
-                        controller: minuteCtrl,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Minute',
-                          labelStyle: TextStyle(color: Colors.white70),
-                          border: OutlineInputBorder(),
+    String? selected;
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: _card,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            title,
+            style: GoogleFonts.montserrat(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          content: StatefulBuilder(
+            builder: (context, setLocal) {
+              return DropdownButtonFormField<String>(
+                value: selected,
+                isExpanded: true,
+                items: players
+                    .map(
+                      (p) => DropdownMenuItem(
+                        value: p.name,
+                        child: Text(
+                          p.name,
+                          style: GoogleFonts.montserrat(color: Colors.white),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(ctx, null),
-                    child: const Text('Cancel'),
-                  ),
-                  ElevatedButton(
-                    onPressed: () {
-                      if (scorerIndex == null) return;
-
-                      final scorer = players.firstWhere(
-                        (p) => p.index == scorerIndex,
-                      );
-                      final assist = assistIndex == null
-                          ? null
-                          : players.where((p) => p.index == assistIndex).toList();
-
-                      Navigator.pop(
-                        ctx,
-                        _GoalPickResult(
-                          scorerIndex: scorer.index,
-                          scorerName: scorer.name,
-                          assistIndex: assist?.isNotEmpty == true
-                              ? assist!.first.index
-                              : null,
-                          assistName: assist?.isNotEmpty == true
-                              ? assist!.first.name
-                              : null,
-                          minute: int.tryParse(minuteCtrl.text.trim()) ??
-                              defaultMinute,
-                        ),
-                      );
-                    },
-                    child: const Text('Save'),
-                  ),
-                ],
+                    )
+                    .toList(),
+                onChanged: (value) => setLocal(() => selected = value),
+                decoration: _inputDecoration('Choose player'),
+                dropdownColor: _card,
+                style: GoogleFonts.montserrat(color: Colors.white),
               );
             },
-          );
-        },
-      );
-    } finally {
-      minuteCtrl.dispose();
-    }
-  }
-
-  Future<void> _addGoalForSide(String side) async {
-    if (!isHost) return;
-
-    final snap = await _fixtureRef.get();
-    final data = snap.data() as Map<String, dynamic>? ?? {};
-    final teamId = _teamIdForSide(data, side);
-    final teamName = _teamNameForSide(data, side);
-
-    if (teamId == null) return;
-
-    final players = await _loadPlayersForTeam(
-      teamId,
-      fallbackTeamName: teamName,
-    );
-
-    final result = await _showGoalPickerDialog(
-      teamName: teamName,
-      players: players,
-      defaultMinute: _currentMatchMinute(data),
-    );
-
-    if (result == null) return;
-
-    try {
-      await _fixtureRef.update({
-        side == 'home' ? 'scoreHome' : 'scoreAway': FieldValue.increment(1),
-      });
-
-      await _incrementPlayerStat(
-        tournId: widget.tournamentId,
-        teamId: teamId,
-        playerIndex: result.scorerIndex,
-        field: 'goals',
-        incrementBy: 1,
-      );
-
-      if (result.assistIndex != null) {
-        await _incrementPlayerStat(
-          tournId: widget.tournamentId,
-          teamId: teamId,
-          playerIndex: result.assistIndex!,
-          field: 'assists',
-          incrementBy: 1,
+          ),
+          actions: [
+            if (allowSkip)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, ''),
+                child: Text(skipLabel),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (selected != null && selected!.isNotEmpty) {
+                  Navigator.pop(ctx, selected);
+                }
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _gold,
+                foregroundColor: Colors.black,
+              ),
+              child: const Text('OK'),
+            ),
+          ],
         );
-      }
-
-      await _fixtureRef.collection('goals').add({
-        'teamId': teamId,
-        'teamName': teamName,
-        'scorerName': result.scorerName,
-        'scorerIndex': result.scorerIndex,
-        'assistName': result.assistName,
-        'assistIndex': result.assistIndex,
-        'timestamp': FieldValue.serverTimestamp(),
-        'matchMinute': result.minute,
-        'type': 'goal',
-        'side': side,
-      });
-
-      if (!mounted) return;
-      setState(() {
-        final cur = side == 'home'
-            ? _toInt(_homeScoreCtrl.text)
-            : _toInt(_awayScoreCtrl.text);
-        if (side == 'home') {
-          _homeScoreCtrl.text = (cur + 1).toString();
-        } else {
-          _awayScoreCtrl.text = (cur + 1).toString();
-        }
-      });
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to add goal: $e')),
-      );
-    }
+      },
+    );
   }
 
-  Future<void> _incrementMetric({
-    required bool homeSide,
-    required String key,
+  Future<void> _handleGoalTap({required bool isTeamA}) async {
+    if (!isHost || _ended) return;
+
+    final status = _latestData['matchStatus'] as String? ?? 'notStarted';
+    if (status == 'notStarted' || status == 'fullTime') return;
+
+    final goalType = await _chooseGoalType();
+    if (goalType == null) return;
+
+    final scoringTeam = isTeamA ? _teamHome : _teamAway;
+    final opponentTeam = isTeamA ? _teamAway : _teamHome;
+
+    final scoringPlayers = await _loadPlayersForTeam(scoringTeam);
+    final opponentPlayers = await _loadPlayersForTeam(opponentTeam);
+
+    String? scorer;
+    String type = 'normal';
+
+    if (goalType == _GoalType.ownGoal) {
+      scorer = await _pickPlayerDialog(
+        title: 'Select Own Goal Player',
+        players: opponentPlayers,
+      );
+      if (scorer == null || scorer.isEmpty) return;
+      type = 'ownGoal';
+    } else if (goalType == _GoalType.penalty) {
+      scorer = await _pickPlayerDialog(
+        title: 'Select Penalty Scorer',
+        players: scoringPlayers,
+      );
+      if (scorer == null || scorer.isEmpty) return;
+      type = 'penalty';
+    } else {
+      scorer = await _pickPlayerDialog(
+        title: 'Select Goal Scorer',
+        players: scoringPlayers,
+      );
+      if (scorer == null || scorer.isEmpty) return;
+      type = 'normal';
+    }
+
+    await _registerGoal(
+      scoringTeam: scoringTeam,
+      scorer: scorer,
+      type: type,
+    );
+  }
+
+  Future<void> _registerGoal({
+    required String scoringTeam,
+    required String scorer,
+    required String type,
   }) async {
-    if (!isHost) return;
+    if (_ended) return;
 
-    final field = homeSide ? 'metricsHome.$key' : 'metricsAway.$key';
+    final isHome = scoringTeam == _teamHome;
+    final minute = _computeDisplayElapsed(_latestData) ~/ 60 + 1;
 
-    try {
-      await _fixtureRef.update({
-        field: FieldValue.increment(1),
-      });
+    final event = <String, dynamic>{
+      'team': scoringTeam,
+      'scorer': scorer,
+      'minute': minute,
+      'type': type,
+      'timestamp': FieldValue.serverTimestamp(),
+    };
 
+    final updates = <String, dynamic>{
+      isHome ? 'scoreHome' : 'scoreAway': FieldValue.increment(1),
+      'goalEvents': FieldValue.arrayUnion([event]),
+    };
+
+    await _fixtureRef.update(updates);
+
+    if (!mounted) return;
+
+    setState(() {
+      if (isHome) {
+        _pulseHome = true;
+      } else {
+        _pulseAway = true;
+      }
+    });
+
+    Future.delayed(const Duration(milliseconds: 750), () {
       if (!mounted) return;
       setState(() {
-        if (homeSide) {
-          _homeMetrics[key] = (_homeMetrics[key] ?? 0) + 1;
+        _pulseHome = false;
+        _pulseAway = false;
+      });
+    });
+  }
+
+  Future<void> _incrementMetric(String metric, bool isTeamA) async {
+    if (!isHost || _ended || _halfState == 'notStarted') return;
+
+    final field = isTeamA ? 'metricsHome.$metric' : 'metricsAway.$metric';
+
+    try {
+      await _fixtureRef.update({field: FieldValue.increment(1)});
+      if (!mounted) return;
+      setState(() {
+        if (isTeamA) {
+          _homeMetrics[metric] = (_homeMetrics[metric] ?? 0) + 1;
         } else {
-          _awayMetrics[key] = (_awayMetrics[key] ?? 0) + 1;
+          _awayMetrics[metric] = (_awayMetrics[metric] ?? 0) + 1;
         }
       });
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to update $key: $e')),
+        SnackBar(content: Text('Failed to update $metric: $e')),
       );
     }
   }
@@ -928,7 +2223,6 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
     final phaseStart = phaseTs?.toDate();
     final persisted = _toInt(_latestData['elapsedSeconds']);
     if (phaseStart == null) return;
-
     if (!_isRunning(status)) return;
 
     final added = DateTime.now().difference(phaseStart).inSeconds;
@@ -956,1110 +2250,54 @@ class _LeagueMatchDetailScreenState extends State<LeagueMatchDetailScreen> {
         _busyTransition = false;
         await _applyFinalResultToPointsTable();
       });
+    } else if (status == 'extra1Running' &&
+        currentElapsed >= Duration(minutes: firstMin + secondMin + _extraFirstMin).inSeconds) {
+      _busyTransition = true;
+      _fixtureRef.update({
+        'matchStatus': 'extra1Done',
+        'elapsedSeconds': currentElapsed,
+        'phaseStart': FieldValue.delete(),
+      }).whenComplete(() {
+        _busyTransition = false;
+      });
+    } else if (status == 'extra2Running' &&
+        currentElapsed >= Duration(minutes: firstMin + secondMin + _extraFirstMin + _extraSecondMin).inSeconds) {
+      _busyTransition = true;
+      _fixtureRef.update({
+        'matchStatus': 'fullTime',
+        'elapsedSeconds': currentElapsed,
+        'phaseStart': FieldValue.delete(),
+      }).whenComplete(() async {
+        _busyTransition = false;
+        await _applyFinalResultToPointsTable();
+      });
     }
   }
 
-  List<Map<String, dynamic>> _goalsForSide(
-    List<Map<String, dynamic>> goals,
-    String side,
-  ) {
-    return goals.where((g) => g['side']?.toString() == side).toList();
-  }
-
-  Widget _buildTeamScoreBlock({
-    required String teamName,
-    required TextEditingController controller,
-    required FocusNode focusNode,
-    required bool homeSide,
-    required bool editable,
-    required Color accent,
-    required VoidCallback onAddGoal,
-  }) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.06),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Column(
-          crossAxisAlignment:
-              homeSide ? CrossAxisAlignment.start : CrossAxisAlignment.end,
-          children: [
-            Row(
-              mainAxisAlignment:
-                  homeSide ? MainAxisAlignment.start : MainAxisAlignment.end,
-              children: [
-                if (homeSide && editable) ...[
-                  _plusButton(onPressed: onAddGoal),
-                  const SizedBox(width: 8),
-                ],
-                Expanded(
-                  child: Text(
-                    teamName,
-                    textAlign: homeSide ? TextAlign.left : TextAlign.right,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.bebasNeue(
-                      fontSize: 24,
-                      height: 0.95,
-                      color: Colors.white,
-                      letterSpacing: 1.2,
-                    ),
-                  ),
-                ),
-                if (!homeSide && editable) ...[
-                  const SizedBox(width: 8),
-                  _plusButton(onPressed: onAddGoal),
-                ],
-              ],
-            ),
-            const SizedBox(height: 10),
-            Align(
-              alignment: homeSide ? Alignment.centerLeft : Alignment.centerRight,
-              child: SizedBox(
-                width: 92,
-                child: TextFormField(
-                  focusNode: focusNode,
-                  controller: controller,
-                  enabled: editable,
-                  readOnly: !editable,
-                  textAlign: TextAlign.center,
-                  keyboardType: TextInputType.number,
-                  style: GoogleFonts.bebasNeue(
-                    fontSize: 30,
-                    height: 1.0,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                  ),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    filled: true,
-                    fillColor: Colors.white.withOpacity(0.08),
-                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(16),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              editable ? 'Tap + or edit' : 'Score',
-              style: GoogleFonts.montserrat(
-                fontSize: 11,
-                color: Colors.white54,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
+  InputDecoration _inputDecoration(String label) {
+    return InputDecoration(
+      labelText: label,
+      labelStyle: GoogleFonts.montserrat(color: Colors.white70),
+      filled: true,
+      fillColor: const Color(0xFF0F1A2A),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
       ),
-    );
-  }
-
-  Widget _plusButton({required VoidCallback onPressed}) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onPressed,
-        child: Container(
-          width: 34,
-          height: 34,
-          decoration: BoxDecoration(
-            color: const Color(0xFF00E5FF).withOpacity(0.16),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: const Color(0xFF00E5FF).withOpacity(0.24)),
-          ),
-          child: const Icon(Icons.add, color: Colors.white, size: 20),
-        ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
       ),
-    );
-  }
-
-  Widget _buildMetricRow({
-    required String metricKey,
-    required String label,
-    required int homeVal,
-    required int awayVal,
-    required bool editable,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.05),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 78,
-              child: Row(
-                children: [
-                  if (editable)
-                    _miniMetricButton(
-                      onPressed: () => _incrementMetric(
-                        homeSide: true,
-                        key: metricKey,
-                      ),
-                    ),
-                  if (editable) const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '$homeVal',
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.montserrat(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                label,
-                textAlign: TextAlign.center,
-                style: GoogleFonts.montserrat(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            SizedBox(
-              width: 78,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '$awayVal',
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.montserrat(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                  if (editable) const SizedBox(width: 8),
-                  if (editable)
-                    _miniMetricButton(
-                      onPressed: () => _incrementMetric(
-                        homeSide: false,
-                        key: metricKey,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ),
+      focusedBorder: const OutlineInputBorder(
+        borderRadius: BorderRadius.all(Radius.circular(16)),
+        borderSide: BorderSide(color: _accent, width: 1.4),
       ),
-    );
-  }
-
-  Widget _miniMetricButton({required VoidCallback onPressed}) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onPressed,
-        child: Container(
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.08),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: Colors.white.withOpacity(0.08)),
-          ),
-          child: const Icon(Icons.add, color: Colors.white, size: 18),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildGoalsCard(List<Map<String, dynamic>> goals) {
-    return Container(
-      margin: const EdgeInsets.only(top: 14),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(22),
-        gradient: LinearGradient(
-          colors: [
-            const Color(0xFF101C2C).withOpacity(0.96),
-            const Color(0xFF0B1624).withOpacity(0.96),
-          ],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 5,
-                height: 22,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF00E5FF),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Text(
-                'Match Timeline',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 30,
-                  color: Colors.white,
-                  letterSpacing: 1.2,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          if (goals.isEmpty)
-            Text(
-              'No goals yet.',
-              style: GoogleFonts.montserrat(
-                color: Colors.white70,
-                fontStyle: FontStyle.italic,
-              ),
-            )
-          else
-            Column(
-              children: List.generate(goals.length, (index) {
-                final g = goals[index];
-                final name = g['scorerName']?.toString() ??
-                    g['playerName']?.toString() ??
-                    'Goal';
-                final assist = g['assistName']?.toString() ?? '';
-                final min = _toInt(g['matchMinute']);
-                final side = g['side']?.toString() ?? '';
-                final isHome = side == 'home';
-
-                return Padding(
-                  padding: EdgeInsets.only(
-                    bottom: index == goals.length - 1 ? 0 : 10,
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isHome
-                          ? const Color(0xFF00E5FF).withOpacity(0.08)
-                          : const Color(0xFFFFD54F).withOpacity(0.08),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: Colors.white.withOpacity(0.05),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.sports_soccer,
-                          size: 18,
-                          color: isHome
-                              ? const Color(0xFF00E5FF)
-                              : const Color(0xFFFFD54F),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '$name ${min > 0 ? "$min'" : ""}',
-                                style: GoogleFonts.montserrat(
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.white,
-                                ),
-                              ),
-                              if (assist.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 2),
-                                  child: Text(
-                                    'Assist: $assist',
-                                    style: GoogleFonts.montserrat(
-                                      fontSize: 11.5,
-                                      color: Colors.white70,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.06),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            isHome ? 'Home' : 'Away',
-                            style: GoogleFonts.montserrat(
-                              color: Colors.white70,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMetricsCard(
-    Map<String, dynamic> metricsConfig,
-    bool editable,
-  ) {
-    final enabledKeys =
-        metricsConfig.keys.where((k) => metricsConfig[k] == true).toList();
-
-    if (enabledKeys.isEmpty) {
-      return Container(
-        margin: const EdgeInsets.only(top: 14),
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: const Color(0xFF101C2C).withOpacity(0.96),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Text(
-          'No stats enabled for this tournament.',
-          style: GoogleFonts.montserrat(
-            color: Colors.white70,
-            fontStyle: FontStyle.italic,
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(top: 14),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF101C2C).withOpacity(0.96),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 5,
-                height: 22,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFD54F),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Text(
-                'Match Metrics',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 30,
-                  color: Colors.white,
-                  letterSpacing: 1.2,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          ...enabledKeys.map((metricKey) {
-            final label = metricKey.isEmpty
-                ? metricKey
-                : '${metricKey[0].toUpperCase()}${metricKey.substring(1)}';
-            final homeVal = _homeMetrics[metricKey] ?? 0;
-            final awayVal = _awayMetrics[metricKey] ?? 0;
-
-            return _buildMetricRow(
-              metricKey: metricKey,
-              label: label,
-              homeVal: homeVal,
-              awayVal: awayVal,
-              editable: editable,
-            );
-          }),
-        ],
-      ),
-    );
-  }
-Widget _buildTopHeader(
-  Map<String, dynamic> data,
-  List<Map<String, dynamic>> goals,
-) {
-  final status = data['matchStatus'] as String? ?? 'notStarted';
-  final round = (data['round'] is num) ? (data['round'] as num).toInt() : 0;
-  final home = data['teamHome'] as String? ?? 'Home';
-  final away = data['teamAway'] as String? ?? 'Away';
-  final homeScore = _toInt(data['scoreHome']);
-  final awayScore = _toInt(data['scoreAway']);
-
-  final location = [
-    widget.tournamentData['district'],
-    widget.tournamentData['state'],
-  ]
-      .where((e) => e != null && e.toString().trim().isNotEmpty)
-      .map((e) => e.toString())
-      .join(', ');
-
-  final isRunning = _isRunning(status);
-  final elapsed = _computeDisplayElapsed(data);
-
-  final firstHalf = _toInt(data['firstHalfDuration']) > 0
-      ? _toInt(data['firstHalfDuration'])
-      : 45;
-  final secondHalf = _toInt(data['secondHalfDuration']) > 0
-      ? _toInt(data['secondHalfDuration'])
-      : 45;
-
-  final firstTarget = firstHalf * 60;
-  final totalTarget = (firstHalf + secondHalf) * 60;
-
-  String timerLabel;
-  if (status == 'notStarted') {
-    timerLabel = 'VS';
-  } else if (status == 'halfTime') {
-    timerLabel = 'Half Time';
-  } else if (status == 'fullTime') {
-    timerLabel = 'Full Time';
-  } else if (status == 'firstHalf' || status == 'secondHalf') {
-    timerLabel = _formatMMSS(elapsed);
-  } else {
-    timerLabel = '--:--';
-  }
-
-  Color statusColor = _statusColor(status);
-  String statusText = _statusLabel(status);
-
-  return Container(
-    padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(28),
-      gradient: LinearGradient(
-        colors: [
-          const Color(0xFF101C2C).withValues(alpha: 0.96),
-          const Color(0xFF0B1624).withValues(alpha: 0.96),
-        ],
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-      ),
-      border: Border.all(
-        color: Colors.white.withValues(alpha: 0.08),
-      ),
-      boxShadow: [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: 0.30),
-          blurRadius: 24,
-          offset: const Offset(0, 12),
-        ),
-      ],
-    ),
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(28),
-      child: Stack(
-        children: [
-          Positioned(
-            top: -35,
-            right: -35,
-            child: _GlowBlob(
-              color: const Color(0xFF00E5FF).withValues(alpha: 0.12),
-              size: 120,
-            ),
-          ),
-          Positioned(
-            left: -35,
-            bottom: -35,
-            child: _GlowBlob(
-              color: const Color(0xFFFFD54F).withValues(alpha: 0.10),
-              size: 120,
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: () => Navigator.maybePop(context),
-                      borderRadius: BorderRadius.circular(999),
-                      child: Container(
-                        width: 46,
-                        height: 46,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: Colors.white.withValues(alpha: 0.08),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.10),
-                          ),
-                        ),
-                        child: const Icon(
-                          Icons.arrow_back_ios_new_rounded,
-                          color: Colors.white,
-                          size: 18,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Container(
-                    width: 58,
-                    height: 58,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: RadialGradient(
-                        colors: [
-                          const Color(0xFF00E5FF).withValues(alpha: 0.32),
-                          const Color(0xFF00E5FF).withValues(alpha: 0.08),
-                        ],
-                      ),
-                      border: Border.all(
-                        color: const Color(0xFF00E5FF).withValues(alpha: 0.18),
-                      ),
-                    ),
-                    child: const Icon(
-                      Icons.emoji_events_outlined,
-                      color: Colors.white,
-                      size: 28,
-                    ),
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'League Match',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: 34,
-                            height: 0.95,
-                            letterSpacing: 1.4,
-                            color: Colors.white,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          location.isEmpty ? 'League Tournament' : location,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: GoogleFonts.montserrat(
-                            color: Colors.white70,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: statusColor.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: statusColor.withValues(alpha: 0.22),
-                      ),
-                    ),
-                    child: Text(
-                      statusText,
-                      style: GoogleFonts.montserrat(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                        letterSpacing: 1.0,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  _HeaderPill(
-                    icon: Icons.groups_rounded,
-                    label: '$round Matchday',
-                    color: const Color(0xFF00E5FF),
-                  ),
-                  const SizedBox(width: 8),
-                  _HeaderPill(
-                    icon: Icons.circle,
-                    label: isRunning ? 'Live' : 'Ready',
-                    color: statusColor,
-                  ),
-                  const SizedBox(width: 8),
-                  _HeaderPill(
-                    icon: Icons.schedule,
-                    label: timerLabel,
-                    color: const Color(0xFFFFD54F),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.05),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    TweenAnimationBuilder<double>(
-                      tween: Tween<double>(begin: 0.88, end: 1.0),
-                      duration: const Duration(milliseconds: 700),
-                      curve: Curves.easeInOut,
-                      builder: (context, value, child) {
-                        return Transform.scale(
-                          scale: isRunning ? value : 1.0,
-                          child: child,
-                        );
-                      },
-                      child: Container(
-                        width: 12,
-                        height: 12,
-                        decoration: BoxDecoration(
-                          color: isRunning
-                              ? statusColor
-                              : const Color(0xFF00E676),
-                          shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(
-                              color: (isRunning
-                                      ? statusColor
-                                      : const Color(0xFF00E676))
-                                  .withValues(alpha: 0.28),
-                              blurRadius: 16,
-                              spreadRadius: 2,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        isRunning
-                            ? 'Live fixtures are moving in real time'
-                            : status == 'fullTime'
-                                ? 'The match is complete'
-                                : 'Tap start to begin the match',
-                        style: GoogleFonts.montserrat(
-                          color: Colors.white,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  _buildTeamScoreBlock(
-                    teamName: home,
-                    controller: _homeScoreCtrl,
-                    focusNode: _homeScoreFocus,
-                    homeSide: true,
-                    editable: isHost && status != 'fullTime',
-                    accent: const Color(0xFF00E5FF),
-                    onAddGoal: () => _addGoalForSide('home'),
-                  ),
-                  const SizedBox(width: 12),
-                  Container(
-                    width: 126,
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 14,
-                      horizontal: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.12),
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          status == 'notStarted'
-                              ? 'VS'
-                              : status == 'halfTime'
-                                  ? 'HALF TIME'
-                                  : status == 'fullTime'
-                                      ? 'FULL TIME'
-                                      : 'LIVE',
-                          style: GoogleFonts.montserrat(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          timerLabel,
-                          textAlign: TextAlign.center,
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: 26,
-                            height: 1.0,
-                            color: Colors.white,
-                            letterSpacing: 1.2,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          status == 'notStarted'
-                              ? 'Press start'
-                              : status == 'halfTime'
-                                  ? 'Break'
-                                  : status == 'fullTime'
-                                      ? 'Done'
-                                      : 'Match running',
-                          textAlign: TextAlign.center,
-                          style: GoogleFonts.montserrat(
-                            color: Colors.white70,
-                            fontSize: 11.5,
-                            height: 1.25,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Container(
-                          width: double.infinity,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.08),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: FractionallySizedBox(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: status == 'notStarted'
-                                ? 0.0
-                                : status == 'halfTime'
-                                    ? (firstTarget == 0
-                                        ? 1.0
-                                        : (elapsed / firstTarget)
-                                            .clamp(0.0, 1.0))
-                                    : status == 'fullTime'
-                                        ? 1.0
-                                        : (totalTarget == 0
-                                            ? 0.0
-                                            : (elapsed / totalTarget)
-                                                .clamp(0.0, 1.0)),
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF00E5FF),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  _buildTeamScoreBlock(
-                    teamName: away,
-                    controller: _awayScoreCtrl,
-                    focusNode: _awayScoreFocus,
-                    homeSide: false,
-                    editable: isHost && status != 'fullTime',
-                    accent: const Color(0xFFFFD54F),
-                    onAddGoal: () => _addGoalForSide('away'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      homeScore.toString(),
-                      textAlign: TextAlign.left,
-                      style: GoogleFonts.montserrat(
-                        color: Colors.white70,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    '$homeScore - $awayScore',
-                    style: GoogleFonts.bebasNeue(
-                      color: Colors.white,
-                      fontSize: 24,
-                      letterSpacing: 1.2,
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      awayScore.toString(),
-                      textAlign: TextAlign.right,
-                      style: GoogleFonts.montserrat(
-                        color: Colors.white70,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-  Widget _buildBottomBar(Map<String, dynamic> data) {
-    final status = data['matchStatus'] as String? ?? 'notStarted';
-
-    if (!isHost) return const SizedBox.shrink();
-
-    Widget startButton;
-    if (status == 'notStarted') {
-      startButton = ElevatedButton.icon(
-        onPressed: _promptDurations,
-        icon: const Icon(Icons.play_arrow_rounded),
-        label: const Text('Start Match'),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF00E5FF),
-          foregroundColor: Colors.black,
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-        ),
-      );
-    } else if (status == 'halfTime') {
-      startButton = ElevatedButton.icon(
-        onPressed: _startSecondHalf,
-        icon: const Icon(Icons.skip_next_rounded),
-        label: const Text('Start 2nd Half'),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF00E5FF),
-          foregroundColor: Colors.black,
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-        ),
-      );
-    } else if (status == 'firstHalf' || status == 'secondHalf') {
-      startButton = ElevatedButton.icon(
-        onPressed: _finishMatch,
-        icon: const Icon(Icons.flag_rounded),
-        label: const Text('Finish Match'),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFFFFD54F),
-          foregroundColor: Colors.black,
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-        ),
-      );
-    } else {
-      startButton = ElevatedButton.icon(
-        onPressed: null,
-        icon: const Icon(Icons.check_circle_outline),
-        label: const Text('Match Finished'),
-        style: ElevatedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-        ),
-      );
-    }
-
-    return SafeArea(
-      minimum: const EdgeInsets.all(12),
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0B1624).withOpacity(0.98),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: _saveScoreAndMetrics,
-                icon: const Icon(Icons.save_outlined),
-                label: const Text('Save Stats'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.white.withOpacity(0.08),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  side: BorderSide(color: Colors.white.withOpacity(0.08)),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(child: startButton),
-          ],
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final metricsConfig =
-        widget.tournamentData['tournamentMetrics'] as Map<String, dynamic>? ??
-            {};
-
-    return Scaffold(
-      backgroundColor: const Color(0xFF07111F),
-      appBar: AppBar(
-        elevation: 0,
-        centerTitle: true,
-        backgroundColor: const Color(0xFF07111F),
-        surfaceTintColor: const Color(0xFF07111F),
-        foregroundColor: Colors.white,
-        title: Text(
-          'Match Details',
-          style: GoogleFonts.montserrat(
-            color: Colors.white,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      ),
-      body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-        stream: _fixtureRef.snapshots(),
-        builder: (ctx, snap) {
-          if (snap.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          if (!snap.hasData || !snap.data!.exists) {
-            return const Center(child: Text('Match not found'));
-          }
-
-          final data = snap.data!.data()!;
-
-          _syncLocalState(data);
-
-          final status = data['matchStatus'] as String? ?? 'notStarted';
-          final processed = data['pointsProcessed'] == true;
-
-          if (status == 'fullTime' &&
-              !processed &&
-              !_pointsApplyTriggered) {
-            _pointsApplyTriggered = true;
-            WidgetsBinding.instance.addPostFrameCallback((_) async {
-              try {
-                await _applyFinalResultToPointsTable();
-              } catch (_) {
-                _pointsApplyTriggered = false;
-              }
-            });
-          }
-
-          final goalsStream = _fixtureRef
-              .collection('goals')
-              .orderBy('timestamp')
-              .snapshots();
-
-          return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: goalsStream,
-            builder: (ctx, goalsSnap) {
-              final goalDocs = goalsSnap.data?.docs ?? [];
-              final goals = goalDocs.map((d) => d.data()).toList();
-
-              return Column(
-                children: [
-                  Expanded(
-                    child: SingleChildScrollView(
-                      physics: const BouncingScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 120),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          _buildTopHeader(data, goals),
-                          const SizedBox(height: 14),
-                          _buildGoalsCard(goals),
-                          _buildMetricsCard(
-                            metricsConfig,
-                            isHost && status != 'fullTime',
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  _buildBottomBar(data),
-                ],
-              );
-            },
-          );
-        },
-      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
     );
   }
 }
 
-class _GoalPickResult {
-  final int scorerIndex;
-  final String scorerName;
-  final int? assistIndex;
-  final String? assistName;
-  final int minute;
-
-  _GoalPickResult({
-    required this.scorerIndex,
-    required this.scorerName,
-    required this.assistIndex,
-    required this.assistName,
-    required this.minute,
-  });
-}
+enum _GoalType { normal, penalty, ownGoal }
 
 class _TeamPlayerChoice {
   final int index;
@@ -2069,77 +2307,4 @@ class _TeamPlayerChoice {
     required this.index,
     required this.name,
   });
-}
-
-class _GlowBlob extends StatelessWidget {
-  final Color color;
-  final double size;
-
-  const _GlowBlob({
-    required this.color,
-    required this.size,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        boxShadow: [
-          BoxShadow(
-            color: color,
-            blurRadius: 80,
-            spreadRadius: 28,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _HeaderPill extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-
-  const _HeaderPill({
-    required this.icon,
-    required this.label,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.06),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, color: color, size: 14),
-            const SizedBox(width: 7),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.montserrat(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }

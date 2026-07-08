@@ -1,9 +1,10 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 
 class JoinOnlineTournamentPage extends StatefulWidget {
@@ -19,7 +20,8 @@ class JoinOnlineTournamentPage extends StatefulWidget {
       _JoinOnlineTournamentPageState();
 }
 
-class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
+class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage>
+    with SingleTickerProviderStateMixin {
   final _formKey = GlobalKey<FormState>();
 
   final TextEditingController nameController = TextEditingController();
@@ -35,6 +37,28 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
   String? _paymentScreenshotName;
 
   bool _isJoining = false;
+
+  late final AnimationController _joiningController;
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _joiningController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    nameController.dispose();
+    teamController.dispose();
+    ageController.dispose();
+    _joiningController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
 
   int _safeInt(dynamic value) {
     if (value is int) return value;
@@ -129,22 +153,53 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
     });
   }
 
+  Future<String?> _uploadToCloudinary({
+    required Uint8List bytes,
+    required String fileName,
+    required String folder,
+  }) async {
+    const cloudName = 'dvrzhdeas';
+    const uploadPreset = 'football_app';
+
+    final uri = Uri.parse(
+      'https://api.cloudinary.com/v1_1/$cloudName/image/upload',
+    );
+
+    final request = http.MultipartRequest('POST', uri)
+      ..fields['upload_preset'] = uploadPreset
+      ..fields['folder'] = folder
+      ..files.add(
+        http.MultipartFile.fromBytes(
+          'file',
+          bytes,
+          filename: fileName,
+        ),
+      );
+
+    final response = await request.send();
+    final responseText = await response.stream.bytesToString();
+
+    if (response.statusCode == 200) {
+      final decoded = jsonDecode(responseText) as Map<String, dynamic>;
+      return decoded['secure_url']?.toString();
+    }
+
+    throw Exception(
+      'Cloudinary upload failed (${response.statusCode}): $responseText',
+    );
+  }
+
   Future<String?> _uploadTeamLogoIfNeeded() async {
     if (_selectedImageBytes == null) return null;
 
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return null;
 
-    final fileName = '${DateTime.now().millisecondsSinceEpoch}_logo.jpg';
-    final ref = FirebaseStorage.instance
-        .ref()
-        .child('online_tournament_joins')
-        .child(widget.tournamentId)
-        .child(user.uid)
-        .child(fileName);
-
-    await ref.putData(_selectedImageBytes!);
-    return ref.getDownloadURL();
+    return _uploadToCloudinary(
+      bytes: _selectedImageBytes!,
+      fileName: '${DateTime.now().millisecondsSinceEpoch}_logo.jpg',
+      folder: 'online_tournament_joins/${widget.tournamentId}/${user.uid}',
+    );
   }
 
   Future<String?> _uploadPaymentScreenshotIfNeeded() async {
@@ -153,16 +208,11 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return null;
 
-    final fileName = '${DateTime.now().millisecondsSinceEpoch}_payment.jpg';
-    final ref = FirebaseStorage.instance
-        .ref()
-        .child('online_tournament_payments')
-        .child(widget.tournamentId)
-        .child(user.uid)
-        .child(fileName);
-
-    await ref.putData(_paymentScreenshotBytes!);
-    return ref.getDownloadURL();
+    return _uploadToCloudinary(
+      bytes: _paymentScreenshotBytes!,
+      fileName: '${DateTime.now().millisecondsSinceEpoch}_payment.jpg',
+      folder: 'online_tournament_payments/${widget.tournamentId}/${user.uid}',
+    );
   }
 
   Future<void> _showSuccessDialog() async {
@@ -207,6 +257,7 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
       final tournamentSnap = await tournamentRef.get();
       final tournamentData = tournamentSnap.data() ?? <String, dynamic>{};
       final maxTeams = _safeInt(tournamentData['teamCount']);
+      final requiresPaymentScreenshot = _safeInt(tournamentData['entryFee']) > 0;
 
       final existingParticipantSnap = await participantDoc.get();
       final participantsSnap = await participantsRef.get();
@@ -218,6 +269,18 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Tournament FULL')),
+        );
+        return;
+      }
+
+      if (requiresPaymentScreenshot && _paymentScreenshotBytes == null) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Payment screenshot is required because the entry fee is above zero.',
+            ),
+          ),
         );
         return;
       }
@@ -234,7 +297,9 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
         'teamLogoName': _selectedImageName ?? '',
         'paymentScreenshotUrl': paymentScreenshotUrl ?? '',
         'paymentScreenshotName': _paymentScreenshotName ?? '',
-        'paymentStatus': paymentScreenshotUrl == null ? 'not_submitted' : 'pending',
+        'paymentStatus': paymentScreenshotUrl == null
+            ? (requiresPaymentScreenshot ? 'not_submitted' : 'not_required')
+            : 'pending',
         'email': user.email ?? '',
         'photoUrl': user.photoURL ?? '',
         'joinedAt': FieldValue.serverTimestamp(),
@@ -678,7 +743,7 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
     );
   }
 
-  Widget _paymentNoteBox() {
+  Widget _paymentNoteBox({required bool isRequired}) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(14),
@@ -688,7 +753,9 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
         border: Border.all(color: Colors.white.withOpacity(0.08)),
       ),
       child: Text(
-        'Payment screenshot is optional here. If you upload it, it will be saved with your participant record for later verification.',
+        isRequired
+            ? 'Payment screenshot is required because this tournament has an entry fee above zero.'
+            : 'Payment screenshot is optional here. If you upload it, it will be saved with your participant record for later verification.',
         style: TextStyle(
           color: Colors.grey.shade300,
           height: 1.45,
@@ -696,7 +763,88 @@ class _JoinOnlineTournamentPageState extends State<JoinOnlineTournamentPage> {
       ),
     );
   }
-Widget _sectionCard({
+
+  Widget _joiningOverlay() {
+    if (!_isJoining) return const SizedBox.shrink();
+
+    return Positioned.fill(
+      child: Container(
+        color: Colors.black.withOpacity(0.55),
+        child: Center(
+          child: Container(
+            width: 220,
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 20),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1220),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: Colors.white.withOpacity(0.1)),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF67E8F9).withOpacity(0.12),
+                  blurRadius: 24,
+                  spreadRadius: 2,
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                RotationTransition(
+                  turns: _joiningController,
+                  child: Container(
+                    width: 74,
+                    height: 74,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: const LinearGradient(
+                        colors: [
+                          Color(0xFF67E8F9),
+                          Color(0xFFC4B5FD),
+                        ],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFF67E8F9).withOpacity(0.2),
+                          blurRadius: 18,
+                          spreadRadius: 2,
+                        ),
+                      ],
+                    ),
+                    child: const Icon(
+                      Icons.sports_soccer_rounded,
+                      color: Colors.black,
+                      size: 38,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Joining Tournament...',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Please wait',
+                  style: TextStyle(
+                    color: Colors.grey.shade300,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionCard({
   required Widget child,
 }) {
   return Container(
@@ -764,6 +912,7 @@ Widget _sectionCard({
           }
 
           final data = tournamentSnapshot.data!.data() ?? <String, dynamic>{};
+          final needsPaymentScreenshot = _safeInt(data['entryFee']) > 0;
 
           return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
             stream: FirebaseFirestore.instance
@@ -805,8 +954,12 @@ Widget _sectionCard({
                         end: Alignment.bottomRight,
                       ),
                     ),
-                    child: SingleChildScrollView(
-                      child: Column(
+                    child: Stack(
+                      children: [
+                        SingleChildScrollView(
+                          key: const PageStorageKey<String>('join_online_tournament_scroll'),
+                          controller: _scrollController,
+                          child: Column(
                         children: [
                           _heroHeader(data),
                           Padding(
@@ -842,7 +995,7 @@ Widget _sectionCard({
                                       _uploadBox(
                                         title: 'Team Logo',
                                         subtitle:
-                                            'Choose Team Logo (Optional)',
+                                            'Choose Team Logo (Optional, temporary)',
                                         bytes: _selectedImageBytes,
                                         fileName: _selectedImageName,
                                         onTap: _pickTeamLogo,
@@ -850,14 +1003,17 @@ Widget _sectionCard({
                                       const SizedBox(height: 12),
                                       _uploadBox(
                                         title: 'Payment Screenshot',
-                                        subtitle:
-                                            'Upload Payment Screenshot (Optional)',
+                                        subtitle: needsPaymentScreenshot
+                                            ? 'Upload Payment Screenshot (Required)'
+                                            : 'Upload Payment Screenshot (Optional)',
                                         bytes: _paymentScreenshotBytes,
                                         fileName: _paymentScreenshotName,
                                         onTap: _pickPaymentScreenshot,
                                       ),
                                       const SizedBox(height: 10),
-                                      _paymentNoteBox(),
+                                      _paymentNoteBox(
+                                        isRequired: needsPaymentScreenshot,
+                                      ),
                                       const SizedBox(height: 14),
                                       SizedBox(
                                         width: double.infinity,
@@ -975,7 +1131,7 @@ Widget _sectionCard({
                                               ? 'You have already joined this tournament.'
                                               : isFull
                                                   ? 'Tournament is full right now. Joining is locked.'
-                                                  : 'Fill the form above and submit your details. Screenshot upload is optional and can be used later for payment verification.',
+                                                  : 'Fill the form above and submit your details. Screenshot upload is required when the entry fee is above zero, and optional otherwise.',
                                           style: TextStyle(
                                             color: Colors.grey.shade300,
                                             height: 1.45,
@@ -1022,6 +1178,9 @@ Widget _sectionCard({
                           ),
                         ],
                       ),
+                        ),
+                        _joiningOverlay(),
+                      ],
                     ),
                   );
                 },

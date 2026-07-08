@@ -1,4 +1,5 @@
-import 'dart:math';
+import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:appdemo/real_league/league_match_detail.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -23,10 +24,13 @@ class LeagueMatchScreen extends StatefulWidget {
 
 class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     with SingleTickerProviderStateMixin {
-  bool isHost = false;
-  late final AnimationController _pulseController;
   final CollectionReference<Map<String, dynamic>> _tournamentsColl =
       FirebaseFirestore.instance.collection('tournaments');
+
+  late final AnimationController _pulseController;
+  late final ValueNotifier<int> _tick;
+  Timer? _timer;
+  bool isHost = false;
 
   static const Color _bg = Color(0xFF07111F);
   static const Color _card = Color(0xFF101C2C);
@@ -40,67 +44,52 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
   @override
   void initState() {
     super.initState();
-    _determineHost();
+    _tick = ValueNotifier<int>(0);
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     )..repeat();
+    _determineHost();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      _tick.value++;
+    });
   }
 
   @override
   void dispose() {
+    _timer?.cancel();
+    _tick.dispose();
     _pulseController.dispose();
     super.dispose();
   }
 
   void _determineHost() {
-    final user = FirebaseAuth.instance.currentUser;
-    final uid = user?.uid ?? '';
-    final creatorId = widget.tournamentData['creatorId'] as String? ?? '';
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final creatorId = (widget.tournamentData['creatorId'] ??
+            widget.tournamentData['createdBy'] ??
+            widget.tournamentData['hostId'] ??
+            widget.tournamentData['ownerId'] ??
+            '')
+        .toString();
     isHost = uid.isNotEmpty && uid == creatorId;
     if (mounted) setState(() {});
   }
 
-  List<_FixtureItem> _parseFixtures(List<QueryDocumentSnapshot> docs) {
-    final items = <_FixtureItem>[];
-    for (final doc in docs) {
-      final data = doc.data() as Map<String, dynamic>;
-      items.add(_FixtureItem.fromMap(doc.id, data));
+  int _toInt(dynamic v) {
+    if (v == null) return 0;
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) {
+      final i = int.tryParse(v);
+      if (i != null) return i;
+      final d = double.tryParse(v);
+      if (d != null) return d.toInt();
     }
-    items.sort((a, b) {
-      final pa = a.statusPriority;
-      final pb = b.statusPriority;
-      if (pa != pb) return pa.compareTo(pb);
-      if (a.roundNumber != b.roundNumber) return a.roundNumber.compareTo(b.roundNumber);
-      return a.createdAtMs.compareTo(b.createdAtMs);
-    });
-    return items;
+    return 0;
   }
 
-  List<_FixtureItem> _sortByRound(List<_FixtureItem> items) {
-    final copy = [...items];
-    copy.sort((a, b) {
-      if (a.roundNumber != b.roundNumber) return a.roundNumber.compareTo(b.roundNumber);
-      if (a.statusPriority != b.statusPriority) return a.statusPriority.compareTo(b.statusPriority);
-      return a.createdAtMs.compareTo(b.createdAtMs);
-    });
-    return copy;
-  }
-
-  Map<int, List<_FixtureItem>> _groupByRound(List<_FixtureItem> items) {
-    final grouped = <int, List<_FixtureItem>>{};
-    for (final item in items) {
-      grouped.putIfAbsent(item.roundNumber, () => []).add(item);
-    }
-    for (final entry in grouped.entries) {
-      entry.value.sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
-    }
-    return Map.fromEntries(
-      grouped.entries.toList()..sort((a, b) => a.key.compareTo(b.key)),
-    );
-  }
-
-  bool _hasFixtures(QuerySnapshot snap) => snap.docs.isNotEmpty;
+  bool _hasFixtures(QuerySnapshot<Map<String, dynamic>> snap) => snap.docs.isNotEmpty;
 
   Future<void> _onSchedulePressed() async {
     final choice = await showDialog<_RoundRobinType>(
@@ -166,9 +155,10 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
         .map(
           (doc) => _TeamSeed(
             id: doc.id,
-            name: doc['teamName'] as String? ?? 'Unknown Team',
+            name: (doc.data()['teamName'] as String? ?? 'Unknown Team').trim(),
           ),
         )
+        .where((t) => t.name.isNotEmpty)
         .toList();
 
     if (teams.length < 2) {
@@ -194,6 +184,15 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
           'scoreHome': 0,
           'scoreAway': 0,
           'matchStatus': 'notStarted',
+          'halfState': 'notStarted',
+          'phaseStart': null,
+          'elapsedSeconds': 0,
+          'firstHalfMin': 45,
+          'secondHalfMin': 45,
+          'extraFirstMin': 0,
+          'extraSecondMin': 0,
+          'penaltyA': null,
+          'penaltyB': null,
           'pointsProcessed': false,
           'createdAt': FieldValue.serverTimestamp(),
         });
@@ -205,6 +204,10 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
       'fixturesGenerated': true,
       'fixturesCreatedAt': FieldValue.serverTimestamp(),
     });
+  }
+
+  List<_FixturePair> _mirrorRound(List<_FixturePair> round) {
+    return round.map((f) => _FixturePair(home: f.away, away: f.home)).toList();
   }
 
   List<List<_FixturePair>> _createRoundRobin(
@@ -232,40 +235,65 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     }
 
     if (type == _RoundRobinType.doubleRound) {
-      final mirror = rounds
-          .map(
-            (round) => round
-                .map((f) => _FixturePair(home: f.away, away: f.home))
-                .toList(),
-          )
-          .toList();
-      rounds.addAll(mirror);
+      rounds.addAll(rounds.map(_mirrorRound).toList());
     }
 
     return rounds;
   }
 
-  int _roundPriority(List<_FixtureItem> items) {
-    if (items.any((e) => e.isLive)) return 0;
-    if (items.any((e) => e.isUpcoming)) return 1;
-    if (items.any((e) => e.isFinished)) return 2;
-    return 1;
-  }
-
-  String _sectionSubtitle(String kind) {
-    switch (kind) {
-      case 'live':
-        return 'Current matches move to the top automatically.';
-      case 'upcoming':
-        return 'These fixtures are waiting to kick off.';
-      case 'finished':
-        return 'Finished matches stay at the bottom.';
-      default:
-        return '';
+  List<_FixtureItem> _parseFixtures(List<QueryDocumentSnapshot<Map<String, dynamic>>> docs) {
+    final items = <_FixtureItem>[];
+    for (final doc in docs) {
+      items.add(_FixtureItem.fromMap(doc.id, doc.data()));
     }
+    items.sort((a, b) {
+      final pa = a.statusPriority;
+      final pb = b.statusPriority;
+      if (pa != pb) return pa.compareTo(pb);
+      if (a.roundNumber != b.roundNumber) return a.roundNumber.compareTo(b.roundNumber);
+      return a.createdAtMs.compareTo(b.createdAtMs);
+    });
+    return items;
   }
 
-  Widget _buildHeader(QuerySnapshot snap, List<_FixtureItem> items) {
+  List<_FixtureItem> _sortByRound(List<_FixtureItem> items) {
+    final copy = List<_FixtureItem>.from(items);
+    copy.sort((a, b) {
+      if (a.roundNumber != b.roundNumber) return a.roundNumber.compareTo(b.roundNumber);
+      if (a.statusPriority != b.statusPriority) return a.statusPriority.compareTo(b.statusPriority);
+      return a.createdAtMs.compareTo(b.createdAtMs);
+    });
+    return copy;
+  }
+
+  Map<int, List<_FixtureItem>> _groupByRound(List<_FixtureItem> items) {
+    final grouped = <int, List<_FixtureItem>>{};
+    for (final item in items) {
+      final round = item.roundNumber <= 0 ? 1 : item.roundNumber;
+      grouped.putIfAbsent(round, () => []);
+      grouped[round]!.add(item);
+    }
+    final sortedKeys = grouped.keys.toList()..sort();
+    return {
+      for (final key in sortedKeys)
+        key: _sortByRound(grouped[key] ?? const <_FixtureItem>[]),
+    };
+  }
+
+  void _openFixture(String fixtureId) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LeagueMatchDetailScreen(
+          tournamentId: widget.docId,
+          fixtureId: fixtureId,
+          tournamentData: widget.tournamentData,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(List<_FixtureItem> items) {
     final liveCount = items.where((e) => e.isLive).length;
     final upcomingCount = items.where((e) => e.isUpcoming).length;
     final finishedCount = items.where((e) => e.isFinished).length;
@@ -297,191 +325,170 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
           ),
         ],
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(28),
-        child: Stack(
-          children: [
-            Positioned(
-              top: -35,
-              right: -35,
-              child: _GlowBlob(color: _accent.withOpacity(0.12), size: 120),
-            ),
-            Positioned(
-              left: -35,
-              bottom: -35,
-              child: _GlowBlob(color: _gold.withOpacity(0.10), size: 120),
-            ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        onTap: () => Navigator.maybePop(context),
-                        borderRadius: BorderRadius.circular(999),
-                        child: Container(
-                          width: 46,
-                          height: 46,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Colors.white.withOpacity(0.08),
-                            border: Border.all(color: Colors.white.withOpacity(0.10)),
-                          ),
-                          child: const Icon(
-                            Icons.arrow_back_ios_new_rounded,
-                            color: Colors.white,
-                            size: 18,
-                          ),
-                        ),
-                      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: () => Navigator.maybePop(context),
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.white.withOpacity(0.08),
+                      border: Border.all(color: Colors.white.withOpacity(0.10)),
                     ),
-                    const SizedBox(width: 12),
-                    Container(
-                      width: 58,
-                      height: 58,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: RadialGradient(
-                          colors: [
-                            _accent.withOpacity(0.32),
-                            _accent.withOpacity(0.08),
-                          ],
-                        ),
-                        border: Border.all(color: _accent.withOpacity(0.18)),
-                      ),
-                      child: const Icon(
-                        Icons.emoji_events_outlined,
-                        color: Colors.white,
-                        size: 28,
-                      ),
+                    child: const Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      color: Colors.white,
+                      size: 18,
                     ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'League Matches',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.bebasNeue(
-                              fontSize: 34,
-                              height: 0.95,
-                              letterSpacing: 1.4,
-                              color: Colors.white,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            location.isEmpty ? 'League Tournament' : location,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.montserrat(
-                              color: Colors.white70,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (isHost && !_hasFixtures(snap))
-                      _HeaderActionButton(
-                        label: 'Schedule',
-                        icon: Icons.schedule,
-                        color: _gold,
-                        onTap: _onSchedulePressed,
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    _HeaderPill(
-                      icon: Icons.groups_rounded,
-                      label: '$teamsCount Teams',
-                      color: _accent,
-                    ),
-                    const SizedBox(width: 8),
-                    _HeaderPill(
-                      icon: Icons.circle,
-                      label: '$liveCount Live',
-                      color: _danger,
-                    ),
-                    const SizedBox(width: 8),
-                    _HeaderPill(
-                      icon: Icons.schedule,
-                      label: '$upcomingCount Upcoming',
-                      color: _gold,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.05),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white.withOpacity(0.08)),
                   ),
-                  child: Row(
-                    children: [
-                      AnimatedBuilder(
-                        animation: _pulseController,
-                        builder: (_, __) {
-                          final t = _pulseController.value;
-                          final scale = 0.92 + (sin(t * pi * 2).abs() * 0.12);
-                          return Transform.scale(
-                            scale: scale,
-                            child: Container(
-                              width: 12,
-                              height: 12,
-                              decoration: BoxDecoration(
-                                color: liveCount > 0 ? _danger : _success,
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: (liveCount > 0 ? _danger : _success).withOpacity(0.28),
-                                    blurRadius: 16,
-                                    spreadRadius: 2,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          liveCount > 0
-                              ? 'Live fixtures are shown first, then upcoming, then finished.'
-                              : 'Upcoming fixtures appear first until live matches start.',
-                          style: GoogleFonts.montserrat(
-                            color: Colors.white,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      _accent.withOpacity(0.32),
+                      _accent.withOpacity(0.08),
                     ],
                   ),
+                  border: Border.all(color: _accent.withOpacity(0.18)),
                 ),
+                child: const Icon(
+                  Icons.emoji_events_outlined,
+                  color: Colors.white,
+                  size: 28,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'League Matches',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.bebasNeue(
+                        fontSize: 34,
+                        height: 0.95,
+                        letterSpacing: 1.4,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      location.isEmpty ? 'League Tournament' : location,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white70,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (isHost && items.isEmpty)
+                _HeaderActionButton(
+                  label: 'Schedule',
+                  icon: Icons.schedule,
+                  color: _gold,
+                  onTap: _onSchedulePressed,
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.05),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white.withOpacity(0.08)),
+            ),
+            child: Row(
+              children: [
+                AnimatedBuilder(
+                  animation: _pulseController,
+                  builder: (_, __) {
+                    final scale = 0.92 + (math.sin(_pulseController.value * math.pi * 2).abs() * 0.12);
+                    return Transform.scale(
+                      scale: scale,
+                      child: Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: liveCount > 0 ? _danger : _success,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: (liveCount > 0 ? _danger : _success).withOpacity(0.28),
+                              blurRadius: 16,
+                              spreadRadius: 2,
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    liveCount > 0
+                        ? 'Live fixtures are shown first, then upcoming, then finished.'
+                        : 'Upcoming fixtures appear first until live matches start.',
+                    style: GoogleFonts.montserrat(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (finishedCount > 0) ...[
+                  const SizedBox(width: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: _success.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: _success.withOpacity(0.22)),
+                    ),
+                    child: Text(
+                      '$finishedCount FT',
+                      style: GoogleFonts.montserrat(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildNoFixturesView() {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -498,17 +505,18 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
           ),
           const SizedBox(height: 18),
           Text(
-            isHost
-                ? 'No fixtures have been scheduled yet.\nTap schedule to generate the league fixtures.'
-                : 'Fixtures will appear here once the host schedules them.',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.montserrat(
-              fontSize: 16,
-              height: 1.5,
-              color: Colors.white.withOpacity(0.9),
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+  isHost
+      ? 'No fixtures have been scheduled yet.\n'
+        'Tap schedule to generate the league fixtures.'
+      : 'Fixtures will appear here once the host schedules them.',
+  textAlign: TextAlign.center,
+  style: GoogleFonts.montserrat(
+    fontSize: 16,
+    height: 1.5,
+    color: Colors.white.withOpacity(0.9),
+    fontWeight: FontWeight.w500,
+  ),
+),
           if (isHost) ...[
             const SizedBox(height: 20),
             ElevatedButton.icon(
@@ -530,12 +538,56 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     );
   }
 
-  Widget _buildLiveFixtureCard(_FixtureItem item) {
+  Widget _sectionTitle(String title, String subtitle, Color accent) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      child: _MatchCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 5,
+                height: 22,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  title,
+                  style: GoogleFonts.bebasNeue(
+                    fontSize: 30,
+                    color: Colors.white,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            subtitle,
+            style: GoogleFonts.montserrat(
+              color: Colors.white70,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _liveFixtureCard(_FixtureItem item) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: _FixtureCard(
         data: item,
         highlightColor: _danger,
+        tick: _tick,
         onTap: () => _openFixture(item.id),
       ).animate().fadeIn(duration: 320.ms).slideY(
             begin: 0.08,
@@ -545,7 +597,7 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     );
   }
 
-  Widget _buildUpcomingFixtureCard(_FixtureItem item) {
+  Widget _upcomingFixtureCard(_FixtureItem item) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       child: _UpcomingFixtureCard(
@@ -560,12 +612,13 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     );
   }
 
-  Widget _buildFinishedFixtureCard(_FixtureItem item) {
+  Widget _finishedFixtureCard(_FixtureItem item) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      child: _MatchCard(
+      child: _FixtureCard(
         data: item,
         highlightColor: _success,
+        tick: _tick,
         onTap: () => _openFixture(item.id),
       ).animate().fadeIn(duration: 320.ms).slideY(
             begin: 0.08,
@@ -575,59 +628,45 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     );
   }
 
-  void _openFixture(String fixtureId) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => LeagueMatchDetailScreen(
-          tournamentId: widget.docId,
-          fixtureId: fixtureId,
-          tournamentData: widget.tournamentData,
-        ),
-      ),
-    );
-  }
-
-  Widget _sectionHeader(String title, String subtitle, Color accent) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      child: _SectionTitle(
-        title: title,
-        subtitle: subtitle,
-        accent: accent,
-      ),
-    );
-  }
-
   Widget _liveSection(List<_FixtureItem> items) {
     if (items.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
     return SliverList(
       delegate: SliverChildBuilderDelegate(
-        (context, index) => _buildLiveFixtureCard(items[index]),
+        (context, index) => _liveFixtureCard(items[index]),
         childCount: items.length,
       ),
     );
   }
 
-  Widget _upcomingSection(Map<int, List<_FixtureItem>> grouped) {
+  Widget _roundSection(
+    Map<int, List<_FixtureItem>> grouped, {
+    required bool finished,
+    required Color accent,
+  }) {
     final roundCards = grouped.entries.toList();
     if (roundCards.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
+
     return SliverList(
       delegate: SliverChildBuilderDelegate(
         (context, index) {
           final entry = roundCards[index];
           final roundItems = _sortByRound(entry.value);
           final total = roundItems.length;
+          final completed = roundItems.where((e) => finished ? e.isFinished : e.isLive).length;
           final upcomingCount = roundItems.where((e) => e.isUpcoming).length;
+
           return Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
             child: _RoundMatchSectionCard(
               roundNumber: entry.key,
               total: total,
-              completed: roundItems.where((e) => e.isFinished).length,
+              completed: completed,
               upcoming: upcomingCount,
-              accent: _gold,
-              children: roundItems.map(_buildUpcomingFixtureCard).toList(),
+              accent: accent,
+              finished: finished,
+              children: roundItems
+                  .map(finished ? _finishedFixtureCard : _upcomingFixtureCard)
+                  .toList(),
             ),
           );
         },
@@ -636,34 +675,7 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     );
   }
 
-  Widget _finishedSection(Map<int, List<_FixtureItem>> grouped) {
-    final roundCards = grouped.entries.toList();
-    if (roundCards.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
-    return SliverList(
-      delegate: SliverChildBuilderDelegate(
-        (context, index) {
-          final entry = roundCards[index];
-          final roundItems = _sortByRound(entry.value);
-          final total = roundItems.length;
-          final finishedCount = roundItems.where((e) => e.isFinished).length;
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: _RoundMatchSectionCard(
-              roundNumber: entry.key,
-              total: total,
-              completed: finishedCount,
-              upcoming: roundItems.where((e) => e.isUpcoming).length,
-              accent: _success,
-              children: roundItems.map(_buildFinishedFixtureCard).toList(),
-            ),
-          );
-        },
-        childCount: roundCards.length,
-      ),
-    );
-  }
-
-  Widget _buildContent(QuerySnapshot snap) {
+  Widget _buildContent(QuerySnapshot<Map<String, dynamic>> snap) {
     final items = _parseFixtures(snap.docs);
     final live = items.where((e) => e.isLive).toList();
     final upcoming = items.where((e) => e.isUpcoming).toList();
@@ -672,30 +684,13 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
     final upcomingGrouped = _groupByRound(upcoming);
     final finishedGrouped = _groupByRound(finished);
 
-    if (items.isEmpty) {
-      return CustomScrollView(
-        physics: const BouncingScrollPhysics(),
-        slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: _buildHeader(snap, items),
-            ),
-          ),
-          SliverToBoxAdapter(
-            child: _buildNoFixturesView(),
-          ),
-        ],
-      );
-    }
-
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
       slivers: [
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: _buildHeader(snap, items).animate().fadeIn(duration: 420.ms).slideY(
+            child: _buildHeader(items).animate().fadeIn(duration: 420.ms).slideY(
                   begin: -0.06,
                   end: 0,
                   duration: 420.ms,
@@ -703,57 +698,82 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
                 ),
           ),
         ),
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: _QuickStatRow(
-              teamsLabel: '${widget.tournamentData['teamsRequired']?.toString() ?? '-'} Teams',
-              fixturesLabel: '${items.length} Fixtures',
-              liveLabel: '${live.length} Live',
-              accent: _accent,
-              gold: _gold,
+        if (items.isEmpty)
+          SliverToBoxAdapter(child: _buildNoFixturesView())
+        else ...[
+          if (live.isNotEmpty) ...[
+            SliverToBoxAdapter(
+              child: _sectionTitle(
+                'Live Fixtures',
+                'Current matches are shown here first.',
+                _danger,
+              ),
+            ),
+            _liveSection(live),
+          ],
+          if (upcoming.isNotEmpty) ...[
+            SliverToBoxAdapter(
+              child: _sectionTitle(
+                'Upcoming Fixtures',
+                'Waiting to kick off.',
+                _gold,
+              ),
+            ),
+            _roundSection(upcomingGrouped, finished: false, accent: _gold),
+          ],
+          if (finished.isNotEmpty) ...[
+            SliverToBoxAdapter(
+              child: _sectionTitle(
+                'Finished Fixtures',
+                'Completed fixtures stay visible here.',
+                _success,
+              ),
+            ),
+            _roundSection(finishedGrouped, finished: true, accent: _success),
+          ],
+        ],
+        const SliverToBoxAdapter(child: SizedBox(height: 96)),
+      ],
+    );
+  }
+
+  Widget _buildBody(QuerySnapshot<Map<String, dynamic>> snap) {
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: 0.10,
+              child: Container(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFF0B1120), Color(0xFF111B3A)],
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                  ),
+                ),
+              ),
             ),
           ),
         ),
-        const SliverToBoxAdapter(child: SizedBox(height: 16)),
-        if (live.isNotEmpty) ...[
-          SliverToBoxAdapter(
-            child: _sectionHeader(
-              'Live Fixtures',
-              _sectionSubtitle('live'),
-              _danger,
-            ),
-          ),
-          _liveSection(live),
-        ],
-        if (upcoming.isNotEmpty) ...[
-          SliverToBoxAdapter(
-            child: _sectionHeader(
-              'Upcoming Fixtures',
-              _sectionSubtitle('upcoming'),
-              _gold,
-            ),
-          ),
-          _upcomingSection(upcomingGrouped),
-        ],
-        if (finished.isNotEmpty) ...[
-          SliverToBoxAdapter(
-            child: _sectionHeader(
-              'Finished Fixtures',
-              _sectionSubtitle('finished'),
-              _success,
-            ),
-          ),
-          _finishedSection(finishedGrouped),
-        ],
-        const SliverToBoxAdapter(child: SizedBox(height: 90)),
+        Positioned(
+          top: -50,
+          right: -60,
+          child: _GlowBlob(color: _accent.withOpacity(0.14), size: 180),
+        ),
+        Positioned(
+          top: 120,
+          left: -50,
+          child: _GlowBlob(color: _gold.withOpacity(0.12), size: 140),
+        ),
+        SafeArea(child: _buildContent(snap)),
       ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       stream: _tournamentsColl.doc(widget.docId).collection('fixtures').snapshots(),
       builder: (ctx, snap) {
         if (snap.hasError) {
@@ -781,37 +801,7 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
 
         return Scaffold(
           backgroundColor: _bg,
-          body: Stack(
-            children: [
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: Opacity(
-                    opacity: 0.10,
-                    child: Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [Color(0xFF0B1120), Color(0xFF111B3A)],
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: -50,
-                right: -60,
-                child: _GlowBlob(color: _accent.withOpacity(0.14), size: 180),
-              ),
-              Positioned(
-                top: 120,
-                left: -50,
-                child: _GlowBlob(color: _gold.withOpacity(0.12), size: 140),
-              ),
-              SafeArea(child: _buildContent(snap.data!)),
-            ],
-          ),
+          body: _buildBody(snap.data!),
           floatingActionButton: isHost && !_hasFixtures(snap.data!)
               ? FloatingActionButton.extended(
                   backgroundColor: _gold,
@@ -827,283 +817,16 @@ class _LeagueMatchScreenState extends State<LeagueMatchScreen>
   }
 }
 
-class _SectionTitle extends StatelessWidget {
-  final String title;
-  final String subtitle;
-  final Color accent;
-
-  const _SectionTitle({
-    required this.title,
-    required this.subtitle,
-    required this.accent,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              width: 5,
-              height: 22,
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                title,
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 30,
-                  color: Colors.white,
-                  letterSpacing: 1.2,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Text(
-          subtitle,
-          style: GoogleFonts.montserrat(
-            color: Colors.white70,
-            fontSize: 12.5,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _HeaderActionButton extends StatelessWidget {
-  final String label;
-  final IconData icon;
-  final Color color;
-  final VoidCallback onTap;
-
-  const _HeaderActionButton({
-    required this.label,
-    required this.icon,
-    required this.color,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.08),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: color.withOpacity(0.18)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, color: color, size: 18),
-              const SizedBox(width: 8),
-              Text(
-                label,
-                style: GoogleFonts.montserrat(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _HeaderPill extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-
-  const _HeaderPill({
-    required this.icon,
-    required this.label,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.06),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: Colors.white.withOpacity(0.08)),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, color: color, size: 14),
-            const SizedBox(width: 7),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.montserrat(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _QuickStatRow extends StatelessWidget {
-  final String teamsLabel;
-  final String fixturesLabel;
-  final String liveLabel;
-  final Color accent;
-  final Color gold;
-static const _danger = Color(0xFFE74C3C);
-  const _QuickStatRow({
-    required this.teamsLabel,
-    required this.fixturesLabel,
-    required this.liveLabel,
-    required this.accent,
-    required this.gold,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: _MiniChip(
-            label: teamsLabel,
-            icon: Icons.groups_rounded,
-            color: accent,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MiniChip(
-            label: fixturesLabel,
-            icon: Icons.event_note_outlined,
-            color: gold,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MiniChip(
-            label: liveLabel,
-            icon: Icons.circle,
-            color: _danger,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _MiniChip extends StatelessWidget {
-  final String label;
-  final IconData icon;
-  final Color color;
-
-  const _MiniChip({
-    required this.label,
-    required this.icon,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.05),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, color: color, size: 14),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: GoogleFonts.montserrat(
-                color: Colors.white,
-                fontSize: 10.8,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _GlowBlob extends StatelessWidget {
-  final Color color;
-  final double size;
-
-  const _GlowBlob({
-    required this.color,
-    required this.size,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        boxShadow: [
-          BoxShadow(
-            color: color,
-            blurRadius: 80,
-            spreadRadius: 28,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MatchCard extends StatelessWidget {
+class _FixtureCard extends StatelessWidget {
   final _FixtureItem data;
   final Color highlightColor;
+  final ValueNotifier<int> tick;
   final VoidCallback onTap;
-static const _danger = Color(0xFFE74C3C);
 
-static const _violet = Color(0xFF9B59B6);
-static const _card = Color(0xFF1B2631);
-static const _card2 = Color(0xFF212F45);
-static const _success = Color(0xFF2ECC71);
-  const _MatchCard({
+  const _FixtureCard({
     required this.data,
     required this.highlightColor,
+    required this.tick,
     required this.onTap,
   });
 
@@ -1119,15 +842,13 @@ static const _success = Color(0xFF2ECC71);
             borderRadius: BorderRadius.circular(22),
             gradient: LinearGradient(
               colors: [
-                _card.withOpacity(0.96),
-                _card2.withOpacity(0.96),
+                const Color(0xFF1B2631).withOpacity(0.96),
+                const Color(0xFF212F45).withOpacity(0.96),
               ],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            border: Border.all(
-              color: highlightColor.withOpacity(0.26),
-            ),
+            border: Border.all(color: highlightColor.withOpacity(0.26)),
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withOpacity(0.28),
@@ -1150,13 +871,15 @@ static const _success = Color(0xFF2ECC71);
                     ),
                     const SizedBox(width: 8),
                     _StatusChip(
-                      text: 'MATCHDAY ${data.roundNumber}',
-                      color: _violet,
+                      text: data.roundLabel,
+                      color: _FixtureCardColors.violet,
                     ),
                     const Spacer(),
-                    if (data.isLive) const _StatusChip(text: 'LIVE', color: _danger),
-                    if (data.isFinished) const SizedBox(width: 8),
-                    if (data.isFinished) const _StatusChip(text: 'FT', color: _success),
+                    if (data.isLive) const _StatusChip(text: 'LIVE', color: _FixtureCardColors.danger),
+                    if (data.isFinished) ...[
+                      const SizedBox(width: 8),
+                      const _StatusChip(text: 'FT', color: _FixtureCardColors.success),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 14),
@@ -1200,7 +923,7 @@ static const _success = Color(0xFF2ECC71);
                               border: Border.all(color: highlightColor.withOpacity(0.25)),
                             ),
                             child: Text(
-                              data.isUpcoming ? 'VS' : data.statusText,
+                              data.isUpcoming ? 'VS' : data.timerLabel(),
                               style: GoogleFonts.montserrat(
                                 color: highlightColor,
                                 fontWeight: FontWeight.w700,
@@ -1250,21 +973,26 @@ static const _success = Color(0xFF2ECC71);
                 ),
                 if (data.isLive) ...[
                   const SizedBox(height: 14),
-                  Row(
-                    children: [
-                      const Icon(Icons.circle, size: 10, color: _danger),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Live now',
-                          style: GoogleFonts.montserrat(
-                            color: Colors.white70,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
+                  ValueListenableBuilder<int>(
+                    valueListenable: tick,
+                    builder: (_, __, ___) {
+                      return Row(
+                        children: [
+                          const Icon(Icons.circle, size: 10, color: _FixtureCardColors.danger),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Live now • ${data.timerLabel()}',
+                              style: GoogleFonts.montserrat(
+                                color: Colors.white70,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ],
+                        ],
+                      );
+                    },
                   ),
                 ],
                 if (data.isFinished && data.homeScore == data.awayScore) ...[
@@ -1415,14 +1143,16 @@ class _RoundMatchSectionCard extends StatelessWidget {
   final int completed;
   final int upcoming;
   final Color accent;
+  final bool finished;
   final List<Widget> children;
-static const _card2 = Color(0xFF212F45);
+
   const _RoundMatchSectionCard({
     required this.roundNumber,
     required this.total,
     required this.completed,
     required this.upcoming,
     required this.accent,
+    required this.finished,
     required this.children,
   });
 
@@ -1435,7 +1165,7 @@ static const _card2 = Color(0xFF212F45);
         borderRadius: BorderRadius.circular(22),
         gradient: LinearGradient(
           colors: [
-            _card2.withOpacity(0.95),
+            const Color(0xFF212F45).withOpacity(0.95),
             const Color(0xFF0F172A).withOpacity(0.95),
           ],
           begin: Alignment.topLeft,
@@ -1476,7 +1206,7 @@ static const _card2 = Color(0xFF212F45);
                     border: Border.all(color: accent.withOpacity(0.22)),
                   ),
                   child: Text(
-                    upcoming > 0 ? 'Upcoming' : 'Finished',
+                    finished ? 'Finished' : upcoming > 0 ? 'Upcoming' : 'Live',
                     style: GoogleFonts.montserrat(
                       color: accent,
                       fontWeight: FontWeight.w800,
@@ -1491,7 +1221,7 @@ static const _card2 = Color(0xFF212F45);
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text(
-              '$completed/$total finished',
+              '$completed/$total shown',
               style: GoogleFonts.montserrat(
                 fontSize: 12.5,
                 color: Colors.white.withOpacity(0.7),
@@ -1547,6 +1277,89 @@ class _StatusChip extends StatelessWidget {
   }
 }
 
+class _GlowBlob extends StatelessWidget {
+  final Color color;
+  final double size;
+
+  const _GlowBlob({
+    required this.color,
+    required this.size,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        boxShadow: [
+          BoxShadow(
+            color: color,
+            blurRadius: 80,
+            spreadRadius: 28,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HeaderActionButton extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _HeaderActionButton({
+    required this.label,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.white.withOpacity(0.08),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: color.withOpacity(0.18)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: color, size: 18),
+              const SizedBox(width: 8),
+              Text(
+                label,
+                style: GoogleFonts.montserrat(
+                  color: Colors.white,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FixtureCardColors {
+  static const Color danger = Color(0xFFFF1744);
+  static const Color success = Color(0xFF00E676);
+  static const Color gold = Color(0xFFFFD54F);
+  static const Color violet = Color(0xFF7C4DFF);
+}
+
 class _FixtureItem {
   final String id;
   final String home;
@@ -1556,6 +1369,13 @@ class _FixtureItem {
   final String status;
   final int roundNumber;
   final int createdAtMs;
+  final int elapsedSeconds;
+  final int firstHalfMin;
+  final int secondHalfMin;
+  final int extraFirstMin;
+  final int extraSecondMin;
+  final int? phaseStartMs;
+  final bool ended;
 
   const _FixtureItem({
     required this.id,
@@ -1566,33 +1386,88 @@ class _FixtureItem {
     required this.status,
     required this.roundNumber,
     required this.createdAtMs,
+    required this.elapsedSeconds,
+    required this.firstHalfMin,
+    required this.secondHalfMin,
+    required this.extraFirstMin,
+    required this.extraSecondMin,
+    required this.phaseStartMs,
+    required this.ended,
   });
 
   factory _FixtureItem.fromMap(String id, Map<String, dynamic> data) {
-    final status = data['matchStatus'] as String? ?? 'notStarted';
+    final rawStatus = (data['matchStatus'] ?? data['halfState'] ?? 'notStarted')
+        .toString()
+        .trim()
+        .toLowerCase();
     final roundNumber = (data['round'] is num)
         ? (data['round'] as num).toInt()
         : int.tryParse('${data['round']}') ?? 0;
     final createdAt = data['createdAt'] as Timestamp?;
+    final phaseStart = data['phaseStart'] as Timestamp?;
+
     return _FixtureItem(
       id: id,
-      home: data['teamHome'] as String? ?? '',
-      away: data['teamAway'] as String? ?? '',
-      homeScore: (data['scoreHome'] is num)
-          ? (data['scoreHome'] as num).toInt()
-          : int.tryParse('${data['scoreHome']}') ?? 0,
-      awayScore: (data['scoreAway'] is num)
-          ? (data['scoreAway'] as num).toInt()
-          : int.tryParse('${data['scoreAway']}') ?? 0,
-      status: status,
+      home: (data['teamHome'] ?? data['teamA'] ?? data['homeTeam'] ?? '').toString().trim(),
+      away: (data['teamAway'] ?? data['teamB'] ?? data['awayTeam'] ?? '').toString().trim(),
+      homeScore: _readInt(data, const ['scoreHome', 'scoreA', 'homeScore']),
+      awayScore: _readInt(data, const ['scoreAway', 'scoreB', 'awayScore']),
+      status: rawStatus.isEmpty ? 'notstarted' : rawStatus,
       roundNumber: roundNumber,
       createdAtMs: createdAt?.millisecondsSinceEpoch ?? 0,
+      elapsedSeconds: _readInt(data, const ['elapsedSeconds', 'elapsed']),
+      firstHalfMin: _fallback45(_readInt(data, const ['firstHalfMin', 'firstHalfDuration'])),
+      secondHalfMin: _fallback45(_readInt(data, const ['secondHalfMin', 'secondHalfDuration'])),
+      extraFirstMin: _readInt(data, const ['extraFirstMin']),
+      extraSecondMin: _readInt(data, const ['extraSecondMin']),
+      phaseStartMs: phaseStart?.millisecondsSinceEpoch,
+      ended: data['isEnded'] as bool? ?? data['ended'] as bool? ?? false,
     );
   }
 
-  bool get isLive => status == 'firstHalf' || status == 'secondHalf' || status == 'halfTime';
-  bool get isUpcoming => status == 'notStarted';
-  bool get isFinished => status == 'fullTime';
+  static int _readInt(Map<String, dynamic> data, List<String> keys) {
+    for (final key in keys) {
+      final v = data[key];
+      if (v == null) continue;
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      final parsed = int.tryParse(v.toString());
+      if (parsed != null) return parsed;
+    }
+    return 0;
+  }
+
+  static int _fallback45(int value) => value == 0 ? 45 : value;
+
+  bool get isLive {
+    final s = status;
+    return s.contains('running') ||
+        s == 'firsthalf' ||
+        s == 'secondhalf' ||
+        s == 'halftime' ||
+        s == 'live' ||
+        s == 'extra1running' ||
+        s == 'extra2running';
+  }
+
+  bool get isUpcoming {
+    final s = status;
+    return s == 'notstarted' || s == 'upcoming' || s == 'scheduled';
+  }
+
+  bool get isFinished {
+    final s = status;
+    return ended ||
+        s == 'fulltime' ||
+        s == 'finished' ||
+        s == 'ended' ||
+        s == 'penaltiesdone' ||
+        s == 'seconddone' ||
+        s == 'firstdone' ||
+        s == 'extra1done' ||
+        s == 'extra2done' ||
+        s.contains('done');
+  }
 
   int get statusPriority {
     if (isLive) return 0;
@@ -1603,33 +1478,77 @@ class _FixtureItem {
 
   String get statusText {
     switch (status) {
-      case 'firstHalf':
+      case 'firsthalf':
         return '1st Half';
-      case 'secondHalf':
+      case 'secondhalf':
         return '2nd Half';
-      case 'halfTime':
+      case 'halftime':
         return 'Half Time';
-      case 'fullTime':
+      case 'extra1running':
+        return 'ET 1';
+      case 'extra1done':
+        return 'ET Break';
+      case 'extra2running':
+        return 'ET 2';
+      case 'extra2done':
+        return 'ET Done';
+      case 'fulltime':
+      case 'finished':
+      case 'ended':
         return 'Full Time';
-      case 'notStarted':
+      case 'penaltiesdone':
+        return 'PEN';
+      case 'notstarted':
+      case 'upcoming':
       default:
         return 'Upcoming';
     }
   }
-static const Color _danger = Color(0xFFE57373);
-static const Color _success = Color(0xFF81C784);
-static const Color _gold = Color(0xFFFFD54F);
+
+  String get roundLabel {
+    if (roundNumber > 0) return 'MATCHDAY $roundNumber';
+    return 'MATCH';
+  }
+
+  String _formatMMSS(int seconds) {
+    final m = seconds ~/ 60;
+    final s = seconds % 60;
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  int _currentElapsedSeconds() {
+    if (phaseStartMs == null) return elapsedSeconds;
+    if (!isLive) return elapsedSeconds;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final diff = ((now - phaseStartMs!) / 1000).floor();
+    return math.max(0, elapsedSeconds + diff);
+  }
+
+  String timerLabel() {
+    if (isUpcoming) return 'VS';
+    if (isFinished) return 'FT';
+    if (status == 'halftime' || status == 'extra1done') return 'HT';
+    return _formatMMSS(_currentElapsedSeconds());
+  }
 
   Color get statusColor {
     switch (status) {
-      case 'firstHalf':
-      case 'secondHalf':
-        return _danger ;
-      case 'halfTime':
-        return _gold;
-      case 'fullTime':
-        return _success;
-      case 'notStarted':
+      case 'firsthalf':
+      case 'secondhalf':
+      case 'live':
+      case 'extra1running':
+      case 'extra2running':
+        return _FixtureCardColors.danger;
+      case 'halftime':
+        return _FixtureCardColors.gold;
+      case 'fulltime':
+      case 'finished':
+      case 'ended':
+        return _FixtureCardColors.success;
+      case 'penaltiesdone':
+        return _FixtureCardColors.violet;
+      case 'notstarted':
+      case 'upcoming':
       default:
         return const Color(0xFF8A94B8);
     }

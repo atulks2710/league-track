@@ -186,55 +186,7 @@ class _LeagueStatsScreenState extends State<LeagueStatsScreen>
                               onTap: () => setState(() => selectedTab = 2),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 14),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(22),
-                            gradient: LinearGradient(
-                              colors: [
-                                _card.withOpacity(0.96),
-                                _card2.withOpacity(0.96),
-                              ],
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                            ),
-                            border: Border.all(color: Colors.white.withOpacity(0.08)),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withOpacity(0.22),
-                                blurRadius: 18,
-                                offset: const Offset(0, 10),
-                              ),
-                            ],
-                          ),
-                          child: Row(
-                            children: [
-                              _MiniStat(
-                                icon: Icons.groups_rounded,
-                                label: 'Teams',
-                                value: _teamsCount > 0 ? '$_teamsCount' : '-',
-                                accent: _accent,
-                              ),
-                              const SizedBox(width: 10),
-                              _MiniStat(
-                                icon: Icons.sports_soccer,
-                                label: 'League',
-                                value: '2',
-                                accent: _gold,
-                              ),
-                              const SizedBox(width: 10),
-                              _MiniStat(
-                                icon: Icons.analytics_outlined,
-                                label: 'Mode',
-                                value: 'Live',
-                                accent: _violet,
-                              ),
-                            ],
-                          ),
-                        ),
+                        ),               
                         const SizedBox(height: 14),
                         SizedBox(
                           height: contentHeight,
